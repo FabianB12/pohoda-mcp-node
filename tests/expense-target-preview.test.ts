@@ -208,7 +208,7 @@ describe("Forma úhrady", () => {
     expect(ws.getColumn(t.colOf("paymentType")).hidden).toBe(false);
     expect((ws.getRow(2).values as unknown[]).map(String)).not.toContain("Platba kartou");
     expect(ws.getCell(3, t.colOf("paymentType")).dataValidation).toMatchObject({ type: "list", errorStyle: "warning" });
-    expect([await t.cell("CARD", "targetDocument"), await t.cell("CARD", "targetSymVar")]).toEqual(["Přidělí se z PK", "Přidělí se z PK"]);
+    expect([await t.cell("CARD", "targetDocument"), await t.cell("CARD", "targetSymVar")]).toEqual(["Přidělí se z řady karet", "Přidělí se z řady karet"]);
 
     await t.importAll();
     await t.submit();
@@ -234,19 +234,39 @@ describe("Forma úhrady", () => {
     await t.edit("P", { paymentType: "kartou" });
     const stale = await t.inspect();
     const error = (id: string) => stale.rows.find((r: any) => r.rowId === id).error;
-    expect(error("K")).toContain("Doklad v POHODĚ Přidělí se z PK → MCPTEST-K1; VS v POHODĚ Přidělí se z PK → vymazat");
-    expect(error("P")).toContain("Doklad v POHODĚ MCPTEST-P1 → Přidělí se z PK");
+    expect(error("K")).toContain("Doklad v POHODĚ Přidělí se z řady karet → MCPTEST-K1; VS v POHODĚ Přidělí se z řady karet → vymazat");
+    expect(error("P")).toContain("Doklad v POHODĚ MCPTEST-P1 → Přidělí se z řady karet");
     await expect(t.submit()).rejects.toThrow(/neukazuje importované hodnoty/);
     await t.edit("K", { targetDocument: "MCPTEST-K1", targetSymVar: null });
-    await t.edit("P", { targetDocument: "Přidělí se z PK", targetSymVar: "Přidělí se z PK" });
+    await t.edit("P", { targetDocument: "Přidělí se z řady karet", targetSymVar: "Přidělí se z řady karet" });
     const view = await t.inspect();
     const planned = (id: string) => view.rows.find((r: any) => r.rowId === id).preview.planned;
     expect(planned("K")).toMatchObject({ originalDocument: "MCPTEST-K1", originalDocumentRule: "source-document", paymentType: "draft" });
-    expect(planned("P")).toMatchObject({ originalDocument: "assigned from the next PK number at import", originalDocumentRule: "card-sequence", paymentType: "creditcard" });
+    expect(planned("P")).toMatchObject({ originalDocument: "assigned from the next number of the card series at import", originalDocumentRule: "card-sequence", paymentType: "creditcard" });
     await t.submit();
     expect(t.header("K").cardPayment).toBeUndefined();
     expect(t.header("K").paymentType).toBe("draft");
     expect(t.header("P")).toMatchObject({ cardPayment: true, paymentType: "creditcard" });
+  });
+
+  it("carries an explicit card series selector to the import for card commitments only", async () => {
+    const t = await setup([
+      { requestId: "K26", tool: "create_other_liability", data: card({ paymentType: "creditcard", numberSeriesId: 194, numberSeries: "26PK" }) },
+      { requestId: "OFF", tool: "create_other_liability", data: card({ paymentType: "creditcard", numberSeriesId: 194, sourceDocumentNumber: "MCPTEST-K2", partnerIco: "27082440", partnerName: "MCPTEST Other s.r.o." }) },
+      { requestId: "INV", tool: "create_invoice", data: taxable({ sourceIssueDate: "2026-10-12", sourceTaxDate: "2026-10-12", sourceDocumentNumber: "MCPTEST-I", numberSeries: "26PF" }) },
+      { requestId: "BAD", tool: "create_other_liability", data: card({ paymentType: "creditcard", numberSeriesId: "x", sourceDocumentNumber: "MCPTEST-K4", partnerIco: "45274649", partnerName: "MCPTEST Third s.r.o." }) }
+    ]);
+    const row = (id: string) => t.prepared.rows.find((r: any) => r.rowId === id);
+    expect(row("K26").preview.planned).toMatchObject({ cardNumberSeries: "26PK / ID 194", originalDocument: "assigned from the next number of the card series at import" });
+    expect(row("INV").reviewNotes).toContain("Pole numberSeries volí číselnou řadu jen pro platbu kartou");
+    expect(row("BAD")).toMatchObject({ action: "review", reviewNotes: expect.stringContaining("Neplatná volba číselné řady plateb kartou") });
+    await t.importAll();
+    await t.edit("BAD", { action: "Vynechat" });
+    await t.edit("OFF", { paymentType: "Převodem", targetDocument: "MCPTEST-K2", targetSymVar: null });
+    await t.submit();
+    expect(t.header("K26")).toMatchObject({ cardPayment: true, numberSeriesId: 194, numberSeries: "26PK" });
+    expect(t.header("OFF")).not.toHaveProperty("numberSeriesId");
+    expect(t.header("INV")).not.toHaveProperty("numberSeries");
   });
 
   it("rejects a non-cash method on a cash voucher and an unknown typed method", async () => {
@@ -296,7 +316,7 @@ describe("Forma úhrady", () => {
     // Wrong agenda: flagged before the preview is delivered, never switched silently.
     expect(row("CASHCARD")).toMatchObject({ action: "review", reviewNotes: expect.stringContaining("Účtenka placená kartou patří do Ostatních závazků") });
     expect(row("PK").action).toBe("import");
-    expect([await t.cell("PK", "targetDocument"), iso(await t.cell("PK", "targetDateDue"))]).toEqual(["Přidělí se z PK", "2026-10-05"]);
+    expect([await t.cell("PK", "targetDocument"), iso(await t.cell("PK", "targetDateDue"))]).toEqual(["Přidělí se z řady karet", "2026-10-05"]);
     expect(row("FP").action).toBe("import");
     expect([await t.cell("FP", "paymentType"), await t.cell("FP", "targetDocument"), iso(await t.cell("FP", "targetDateDue"))]).toEqual(["Kartou", "MCPTEST-FPK", "2026-10-26"]);
     await t.importAll();
@@ -318,7 +338,7 @@ describe("Forma úhrady", () => {
     await t.addLegacy({ OLD: { cardPayment: "Ano" }, BAD: { cardPayment: "Ano" } });
     const view = await t.inspect();
     // The legacy card flag switches OLD to PK numbering, so its shown number is stale.
-    expect(view.rows.find((r: any) => r.rowId === "OLD")).toMatchObject({ valid: false, error: expect.stringContaining("Doklad v POHODĚ MCPTEST-K1 → Přidělí se z PK") });
+    expect(view.rows.find((r: any) => r.rowId === "OLD")).toMatchObject({ valid: false, error: expect.stringContaining("Doklad v POHODĚ MCPTEST-K1 → Přidělí se z řady karet") });
     expect(view.rows.find((r: any) => r.rowId === "BAD")).toMatchObject({ valid: false, error: expect.stringContaining("Platba kartou = Ano, ale Forma úhrady = Hotově") });
     await t.addLegacy({ BAD: { cardPayment: "Ne" } }); // a second legacy column is a duplicate header
     await expect(t.inspect()).rejects.toThrow(/DUPLICATE_COLUMN/);

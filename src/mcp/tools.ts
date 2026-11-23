@@ -104,9 +104,9 @@ const expenseHeaderShape = {
   sourceSymVar: z.string().default(""),
   sourcePaymentDate: z.string().default(""),
   sourceDueDate: z.string().default(""),
-  cardPayment: z.boolean().default(false).describe("Card purchase in Ostatni zavazky. PK series determines K/variable symbol for amounts <=10000 CZK."),
-  numberSeries: z.string().default(""),
-  numberSeriesId: z.number().int().positive().optional(),
+  cardPayment: z.boolean().default(false).describe("Card purchase in Ostatni zavazky. The unit's card number series (e.g. PK26 or 26PK) determines K/variable symbol for amounts <=10000 CZK."),
+  numberSeries: z.string().default("").describe("Number series prefix. For a card commitment: explicit card series of this unit, validated for Ostatni zavazky and the VAT-period year."),
+  numberSeriesId: z.number().int().positive().optional().describe("POHODA number series ID; for a card commitment it selects the unit's card series, validated for Ostatni zavazky and the VAT-period year."),
   total: moneySchema.optional().describe("Exact final payable amount AFTER rounding; required for summary-only expenses."),
   roundingAmount: moneySchema.optional(),
   homePayableCZK: moneySchema.optional().describe("Verified CZK payable for foreign currency threshold decisions; never guess a conversion rate."),
@@ -1138,7 +1138,7 @@ export function registerPohodaTools(server: McpServer, context: PohodaServerCont
 
   server.registerTool("create_other_liability", {
     title: "Create Pohoda other liability",
-    description: "Use prepare_expense_review then import_expense_review for Ostatni zavazky; direct expense creation is disabled. cardPayment=true applies the live PK-series K/variable-symbol policy. Supplier linking and stored-field verification are automatic.",
+    description: "Use prepare_expense_review then import_expense_review for Ostatni zavazky; direct expense creation is disabled. cardPayment=true applies the K/variable-symbol policy with the unit's live card number series. Supplier linking and stored-field verification are automatic.",
     inputSchema: {
       ...otherLiabilityCreateSchema.shape,
       dataPackId: z.string().default(""), databaseId: databaseIdSchema

@@ -5,6 +5,7 @@ import { PdfArchive, PdfDocumentArchiver, normalizeSourcePages, shortcutTargetsM
 import { resolveExpensePolicy } from "../pohoda/expense-policy.js";
 import { toMinorUnits, sumHomeCurrency, moneyValue } from "../pohoda/money.js";
 import { classifyExpenseWriteResponse } from "./expense-write-response.js";
+import { formatSeriesNumber, numberSeriesRows, selectCardSeries, seriesCounter, storedCardSequence, type CardSeriesCounter, type CardSeriesSelector, type NumberSeriesRow } from "./card-series.js";
 import { readAddressBook, resolveSupplier, supplierEvidence, SupplierIdentityError, dicKey, type AddressBookLookup, type AddressRecord } from "./supplier-identity.js";
 import { CzechRegistryClient, companyKey, classifyVat, mapAresAddress, matchSubjects, normalizeDic, normalizeIco, adisCandidates, decideNonPayerTreatment, type AresSubject } from "../registry/czech-registry.js";
 
@@ -506,44 +507,47 @@ export class ExpenseImporter {
       }
     }
 
-    // Resolve the actual POHODA series, including positions consumed by larger card purchases.
-    const cards = expenses.filter((op) => op.header.cardPayment && !existing.has(op));
-    if (cards.length) {
+    // Resolve the unit's real card series (any prefix: PK26, 26PK, ...), including positions
+    // consumed by larger card purchases. Existing card records keep their stored number;
+    // its counter is read through the unit's own series, never a period-derived prefix.
+    const cardOps = expenses.filter((op) => op.header.cardPayment);
+    if (cardOps.length) {
       const response = await this.client.listRecords("numericalSeries", {}, "", target);
       if (!response.isOk()) throw new Error("Cannot read card number series.");
-      const series = response.items.flatMap((item) => recordsIn(item.data)).map(headerOf);
-      const counters = new Map<string, { next: number; width: number; prefix: string; id: number }>();
-      for (const op of cards) {
-        const h = op.header, prefix = `PK${text(h.vatPeriod).slice(2, 4)}`;
-        let counter = counters.get(prefix);
-        if (!counter) {
-          const matches = series.filter((row) => (!row.agenda || row.agenda === "ostatni_zavazky") && (h.numberSeriesId ? Number(row.id) === Number(h.numberSeriesId) : (h.numberSeries ? row.prefix === h.numberSeries : row.prefix === prefix || `${row.prefix}${row.number}`.startsWith(prefix))) && (!row.year || text(row.year) === text(h.vatPeriod).slice(0, 4)));
-          if (matches.length !== 1) throw new Error(`Card series ${prefix} must exist exactly once in this accounting unit.`);
-          const row = matches[0]!, top = text(row.topNumber);
-          const fullConfigured = `${row.prefix}${row.number}`;
-          const configured = fullConfigured.startsWith(prefix) ? fullConfigured.slice(prefix.length) : text(row.number);
-          const tail = top.startsWith(prefix) ? top.slice(prefix.length) : top;
-          if (!/^\d+$/.test(configured) || (tail && !/^\d+$/.test(tail))) throw new Error(`Cannot determine next number for ${prefix}; inspect the series.`);
-          counter = { next: Math.max(Number(configured), tail ? Number(tail) + 1 : 1), width: Math.max(configured.length, tail.length), prefix, id: Number(row.id) };
-          counters.set(prefix, counter);
-        }
+      const series = numberSeriesRows(response.items.flatMap((item) => recordsIn(item.data)).map(headerOf));
+      const counters = new Map<string, CardSeriesCounter>();
+      const selectorOf = (h: Fields): CardSeriesSelector => ({ year: text(h.vatPeriod).slice(0, 4), numberSeriesId: h.numberSeriesId, numberSeries: h.numberSeries });
+      for (const op of cardOps) {
+        if (existing.has(op)) continue;
+        const h = op.header, row = selectCardSeries(series, selectorOf(h));
+        const key = `${row.id ? `id:${row.id}` : `prefix:${row.prefix}`}`;
+        let counter = counters.get(key);
+        if (!counter) { counter = seriesCounter(row); counters.set(key, counter); }
         h.cardSequence = counter.next++;
-        const requested = `${counter.prefix}${text(h.cardSequence).padStart(counter.width, "0")}`;
+        const requested = formatSeriesNumber(counter, h.cardSequence);
         if (h.number && h.number !== requested) throw new Error(`Requested card number ${h.number} does not match next POHODA number ${requested}.`);
-        h.number = requested; h.numberSeries = prefix;
-        if (counter.id) h.numberSeriesId = counter.id;
+        // The requested number is written without series references (see buildRequestedNumber).
+        h.number = requested; h.numberSeries = row.prefix;
+        if (row.id) h.numberSeriesId = row.id; else delete h.numberSeriesId;
+      }
+      for (const op of cardOps) {
+        const old = existing.get(op);
+        if (!old) continue;
+        const previousNumber = text(headerOf(old).number?.numberRequested);
+        let selected: NumberSeriesRow | undefined;
+        try { selected = selectCardSeries(series, selectorOf(op.header)); }
+        catch (error) {
+          // Verification of an existing card may use its stored series, but an
+          // invalid explicit selector must never be silently ignored.
+          if (op.header.numberSeriesId || op.header.numberSeries) throw error;
+          selected = undefined;
+        }
+        const sequence = storedCardSequence(previousNumber, series, selected, selectorOf(op.header).year);
+        if (op.header.number && op.header.number !== previousNumber) throw new Error("Requested card number differs from the existing source document.");
+        op.header.number = previousNumber; op.header.cardSequence = sequence;
       }
     }
     for (const op of expenses) {
-      const old = existing.get(op);
-      if (old && op.header.cardPayment) {
-        const previousNumber = text(headerOf(old).number?.numberRequested);
-        const prefix = `PK${text(op.header.vatPeriod).slice(2, 4)}`;
-        const suffix = previousNumber.startsWith(prefix) ? previousNumber.slice(prefix.length) : "";
-        if (!/^\d+$/.test(suffix)) throw new Error(`Existing card number ${previousNumber} does not match ${prefix}.`);
-        if (op.header.number && op.header.number !== previousNumber) throw new Error("Requested card number differs from the existing source document.");
-        op.header.number = previousNumber; op.header.cardSequence = Number(suffix);
-      }
       replaceHeader(op.header, resolveExpensePolicy(op.header, op.items, op.tool === "create_cash_voucher" ? "voucher" : "invoice"));
       // Last step after policy: the marker is the retry identity written and verified in intNote.
       op.header._retryMarker = retryMarker(op.header.extSystemName, op.header.extId);

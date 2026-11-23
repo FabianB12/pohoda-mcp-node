@@ -216,8 +216,8 @@ describe("Real XLSX reviewed-import integration", () => {
     it.each(cases)("card commitment %s", async (_label, total, rounding, above) => {
       const { prepared, submit, runs } = await setup({ ...pn(total, rounding), cardPayment: true }, undefined, "create_other_liability");
       const doc = await cell(prepared.workbookPath, "targetDocument"), vs = await cell(prepared.workbookPath, "targetSymVar");
-      expect(doc.value).toBe(above ? "UCT-4711" : "Přidělí se z PK");
-      expect(vs.value).toBe(above ? null : "Přidělí se z PK");
+      expect(doc.value).toBe(above ? "UCT-4711" : "Přidělí se z řady karet");
+      expect(vs.value).toBe(above ? null : "Přidělí se z řady karet");
       await submit();
       const result = imported(runs[0].ops[0].header, "create_other_liability");
       expect(result.originalDocument).toBe(above ? "UCT-4711" : "K7");

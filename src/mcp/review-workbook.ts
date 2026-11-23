@@ -84,7 +84,7 @@ export const SUPPLIER_ID_LABEL = "ID adresy v POHODĚ (jen pro kontrolu)";
 /** Data columns that may be absent (read-only; older or user-trimmed workbooks). */
 const OPTIONAL_DATA_COLUMNS = new Set(["partnerId"]);
 
-const TARGET_NOTE = "Hodnota, kterou import zapíše do POHODY (podle sdílených pravidel importu). Úprava se při kontrole převede na zdrojový údaj a znovu přepočítá; pokud ji pravidla nedovolí (např. pozdní doklad, číslování PK), import ji odmítne s vysvětlením.";
+const TARGET_NOTE = "Hodnota, kterou import zapíše do POHODY (podle sdílených pravidel importu). Úprava se při kontrole převede na zdrojový údaj a znovu přepočítá; pokud ji pravidla nedovolí (např. pozdní doklad, číslování plateb kartou), import ji odmítne s vysvětlením.";
 
 /**
  * Column layout of the "Doklady" sheet, in written order. The visible "DO POHODY" group
@@ -107,14 +107,14 @@ export const REVIEW_COLUMNS: readonly ReviewColumn[] = [
   col("partnerCity", "Obec dodavatele", "text", "target", 20),
   col("partnerZip", "PSČ dodavatele", "id", "target", 10),
   col("partnerId", SUPPLIER_ID_LABEL, "integer", "target", 12, "Jen pro kontrolu. Příprava sem doplní jen adresu ověřenou v adresáři POHODY podle IČO, DIČ nebo názvu dodavatele z dokladu. Číslo nepište ani neměňte: dodavatele opravte ve sloupcích Dodavatel, IČO, DIČ a import adresu dohledá znovu. Vymazání buňky propojení zruší."),
-  col("targetDocument", "Doklad v POHODĚ", "targetText", "target", 15, `${TARGET_NOTE} Hotovost do 10 000 Kč: prázdné. Karta do 10 000 Kč: číslo přidělí import z řady PK.`),
+  col("targetDocument", "Doklad v POHODĚ", "targetText", "target", 15, `${TARGET_NOTE} Hotovost do 10 000 Kč: prázdné. Karta do 10 000 Kč: číslo přidělí import z číselné řady plateb kartou.`),
   col("targetSymVar", "VS v POHODĚ", "targetText", "target", 13, TARGET_NOTE),
   col("targetDate", "Datum dokladu", "targetDate", "target", 12, `${TARGET_NOTE} Pozdní doklad: 1. den období DPH; původní data zůstávají v interní poznámce.`),
   col("targetDateTax", "Datum DPH", "targetDate", "target", 12, TARGET_NOTE),
   col("targetDateAccounting", "Účetní datum", "targetDate", "target", 12, `${TARGET_NOTE} Prázdné = neodesílá se (POHODA použije své výchozí).`),
   col("targetDateKHDPH", "Datum KH DPH", "targetDate", "target", 12, `${TARGET_NOTE} PN nemá datum KH.`),
   col("targetDateDue", "Datum splatnosti", "targetDate", "target", 12, `${TARGET_NOTE} Splatnost podle dokladu; doklad bez splatnosti je splatný dnem vystavení (původní datum, i u pozdního dokladu). Pokladní výdej datum splatnosti v POHODĚ nemá (XML pokladního dokladu je neobsahuje), proto zůstává prázdné a nic se nezapisuje.`),
-  col("paymentType", "Forma úhrady", "paymentMethod", "target", 12, "Hotově / Kartou / Převodem / Dobírkou podle dokladu; prázdné = neznámo. Ostatní závazek s Formou Kartou se čísluje řadou PK (do 10 000 Kč Doklad K + číslo a VS = číslo, nad 10 000 Kč číslo dokladu dodavatele). Pokladní výdej je vždy Hotově. Jiné formy POHODY (Složenkou, Inkasem, Šekem, Zápočtem, Zálohou) zůstávají zachovány."),
+  col("paymentType", "Forma úhrady", "paymentMethod", "target", 12, "Hotově / Kartou / Převodem / Dobírkou podle dokladu; prázdné = neznámo. Ostatní závazek s Formou Kartou se čísluje číselnou řadou plateb kartou dané jednotky, např. PK26 nebo 26PK (do 10 000 Kč Doklad K + číslo a VS = číslo, nad 10 000 Kč číslo dokladu dodavatele). Pokladní výdej je vždy Hotově. Jiné formy POHODY (Složenkou, Inkasem, Šekem, Zápočtem, Zálohou) zůstávají zachovány."),
   col("accountIds", "Účet dokladu", "text", "target", 14),
   col("paymentAccountNumber", "Číslo bankovního účtu", "id", "target", 24),
   col("paymentBankCode", "Kód banky", "id", "target", 10),
@@ -428,9 +428,10 @@ export function collapsedReviewColumns(rows: readonly ReviewRow[], vatPeriod: st
   return hidden;
 }
 
-/** Shown instead of a number the importer reserves from the PK series at import time. */
-export const CARD_SEQUENCE_PLACEHOLDER = "Přidělí se z PK";
-const LEGACY_CARD_PLACEHOLDERS = ["K + další č. PK", "další č. PK"];
+/** Shown instead of a number the importer reserves from the unit's card series (PK26, 26PK, ...) at import time. */
+export const CARD_SEQUENCE_PLACEHOLDER = "Přidělí se z řady karet";
+/** Placeholders written by older workbooks; read as the current one. */
+const LEGACY_CARD_PLACEHOLDERS = ["Přidělí se z PK", "K + další č. PK", "další č. PK"];
 
 export type ReviewTargets = Record<string, string | number | null>;
 
@@ -718,7 +719,7 @@ function describePlan(row: ReviewRow, vatPeriod: string): string {
     lines.push(dates.join(", "));
     if (policy.taxMode === "nonTax") lines.push(blank(result.priceNone) ? "PN: v sazbě 0 %, bez data KH." : `PN: celá částka ${czechAmount(result.priceNone)} v sazbě 0 %, bez data KH.`);
     else if (policy.taxMode === "taxable") lines.push("Daňový doklad – odpočet DPH podle zdrojových částek.");
-    if (policy.originalDocumentRule === "card-sequence") lines.push("Karta ≤ 10 000 Kč: Doklad K + další číslo řady PK, VS = stejné číslo (přidělí import).");
+    if (policy.originalDocumentRule === "card-sequence") lines.push("Karta ≤ 10 000 Kč: Doklad K + další číslo číselné řady plateb kartou, VS = stejné číslo (přidělí import).");
     else if (policy.originalDocumentRule === "card-source-document") lines.push(`Karta > 10 000 Kč: Doklad ${result.originalDocument ?? "—"}.`);
     else if (policy.originalDocumentRule === "omitted-at-or-below-threshold") lines.push("Hotovost ≤ 10 000 Kč: bez čísla Dokladu.");
     for (const notice of policy.notices ?? []) { const textValue = czechPolicyNotice(notice); if (textValue) lines.push(`Upozornění: ${textValue}`); }
@@ -798,13 +799,13 @@ async function writeGuideSheet(workbook: ExcelJS.Workbook, input: ReviewWorkbook
     ["ID kontroly", input.reviewId],
     ["Počet řádků", String(input.rows.length)],
     ["", ""],
-    ["1. Úpravy", "List Doklady ukazuje jen hodnoty, které import zapíše do POHODY (DO POHODY). Upravujte je přímo; import úpravu převede na zdrojový údaj a přepočítá. Co pravidla nedovolí (pozdní doklad, číslování PK, PN), import odmítne s vysvětlením. Původní zdrojové údaje zůstávají v interní poznámce."],
+    ["1. Úpravy", "List Doklady ukazuje jen hodnoty, které import zapíše do POHODY (DO POHODY). Upravujte je přímo; import úpravu převede na zdrojový údaj a přepočítá. Co pravidla nedovolí (pozdní doklad, číslování plateb kartou, PN), import odmítne s vysvětlením. Původní zdrojové údaje zůstávají v interní poznámce."],
     ["2. Akce", "Importovat / Prověřit / Vynechat. Import proběhne pouze po vašem výslovném pokynu a jen pro řádky Importovat."],
     ["3. Text vs. poznámka", "„Text dokladu v POHODĚ“ je krátký text dokladu. „Poznámka ke kontrole“ slouží jen vám a do POHODY se nepřenáší."],
     ["4. Plán importu", "Skrytý souhrn pravidel importu (rozbalte +); nikdy se neimportuje."],
     ["5. Pozdní doklady", "Je-li DUZP (u PN datum dokladu) ve starším měsíci než zvolené období DPH, Datum dokladu, Datum DPH, Účetní datum a Datum KH DPH jsou 1. den období – tak je list ukazuje i import zapíše. Původní data jsou v interní poznámce."],
     ["6. PN (nedaňový)", "Členění DPH PN: celá částka včetně případné DPH dodavatele je v Bez DPH / PN, bez data KH. Chybějící DIČ samo neprokazuje neplátce."],
-    ["7. Forma úhrady", "Hotově / Kartou / Převodem / Dobírkou podle dokladu; prázdné = neznámo. Ostatní závazek s Formou Kartou pokračuje řadou PK: do 10 000 Kč Doklad K + číslo, VS = číslo; nad 10 000 Kč číslo dokladu dodavatele. Změna z Kartou na jinou formu číslování PK zruší. Pokladní výdej je vždy Hotově; účtenka placená kartou patří do Ostatních závazků, ne do Pokladny."],
+    ["7. Forma úhrady", "Hotově / Kartou / Převodem / Dobírkou podle dokladu; prázdné = neznámo. Ostatní závazek s Formou Kartou pokračuje číselnou řadou plateb kartou dané jednotky (např. PK26 nebo 26PK): do 10 000 Kč Doklad K + číslo, VS = číslo; nad 10 000 Kč číslo dokladu dodavatele. Změna z Kartou na jinou formu toto číslování zruší. Pokladní výdej je vždy Hotově; účtenka placená kartou patří do Ostatních závazků, ne do Pokladny."],
     ["8. Hotovost", "Pokladní výdej má Doklad jen nad 10 000 Kč po zaokrouhlení; datum úhrady je skutečné datum platby. Datum splatnosti pokladní doklad v POHODĚ nemá, proto zůstává prázdné."],
     ["9. Splatnost", "Datum splatnosti faktur a závazků je podle dokladu; když jej doklad neuvádí, je to původní datum vystavení."],
     ["10. Částky", "Celkem je částka k úhradě po zaokrouhlení přesně podle dokladu; zaokrouhlení z dokladu se nevypouští a Celkem se nenahrazuje součtem základu a DPH. Prázdná buňka není totéž co 0."],

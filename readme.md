@@ -24,8 +24,8 @@ Run the MCP server with:
 node dist/index.js
 ```
 
-On Windows you can also use `run-server.cmd`, which loads `.env`, builds when needed,
-and then starts `dist/index.js`.
+On Windows you can also use `run-server.cmd`, which loads `.env` and builds only when `dist/index.js` is missing. Run `npm run build` after updating source files; restarting the app alone does not rebuild them. The launcher
+then starts `dist/index.js`.
 
 ## Configuration
 
@@ -251,7 +251,7 @@ Duplicate rows are pink, with a short reference in the existing review note. Mat
 fields receive a stronger tint; yellow identifies fields needing correction. Ordinary
 rows have no status text, and the detailed import plan is collapsed by default.
 Předkontace, Členění DPH and read-only computed `Doklad`/`VS v POHODĚ` stay visible;
-the latter show what import writes (e.g. no Doklad for cash ≤ 10 000 Kč, `K` + PK number
+the latter show what import writes (e.g. no Doklad for cash ≤ 10 000 Kč, `K` + card-series counter
 for cards) while `Číslo dokladu dodavatele` keeps the source number. Optional fields that
 are empty and irrelevant to every row are collapsed but remain editable.
 `Datum úhrady` is not shown: a documented payment date passed to preparation is kept and
@@ -326,8 +326,8 @@ VAT-treatment decision; current registry status does not prove historical status
 `lookup_supplier_registry` looks up Czech suppliers through ARES and returns current
 VAT evidence. Expense writes resolve/create contacts, mark suppliers and verify links.
 Cash expense `Doklad` is populated only above CZK 10,000 payable after rounding.
-For commitments with `paymentType=creditcard` (legacy alias `cardPayment=true`), the live
-PK sequence drives `KN`/variable symbol N at or below CZK 10,000; above it the source
+For commitments with `paymentType=creditcard` (legacy alias `cardPayment=true`), the unit's live
+card number series (e.g. PK26 or 26PK; never assumed from the period) drives `KN`/variable symbol N at or below CZK 10,000; above it the source
 references are used. The review workbook shows Forma úhrady (Hotově, Kartou, Převodem,
 Dobírkou, ...) and only the values written to POHODA; source facts stay in the manifest.
 For received invoices only, an explicit variable symbol is kept unchanged; a missing one

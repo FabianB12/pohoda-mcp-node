@@ -188,7 +188,7 @@ describe("review workbook round trip", () => {
     // A prepared card flag without a method is shown and read back as Kartou, not blank.
     expect(second!.data).toMatchObject({ paymentType: "creditcard", classificationVAT: "PN", sourcePages: [3] });
     expect(second!.data).not.toHaveProperty("cardPayment");
-    expect(second!.targets).toMatchObject({ targetDocument: "Přidělí se z PK", targetSymVar: "Přidělí se z PK", targetPriceNone: 250, targetTotal: 250, targetDateKHDPH: null });
+    expect(second!.targets).toMatchObject({ targetDocument: "Přidělí se z řady karet", targetSymVar: "Přidělí se z řady karet", targetPriceNone: 250, targetTotal: 250, targetDateKHDPH: null });
     expect(third!.reviewNotes).toBe("=nejde o vzorec");
     expect(third!.data.text).toBe("=SUM(A1:A2) jen text");
     expect(third!.data.cashAccount).toBe("HP");
@@ -297,7 +297,7 @@ describe("review workbook round trip", () => {
     expect(String(ws.getCell(3, plan).value)).toMatch(/Pozdní doklad → data na 1\. den období 01\.03\.2026/);
     expect(String(ws.getCell(3, plan).value)).toMatch(/KH 01\.03\.2026/);
     expect(String(ws.getCell(4, plan).value)).toMatch(/PN: celá částka 250,00 v sazbě 0 %, bez data KH/);
-    expect(String(ws.getCell(4, plan).value)).toMatch(/Doklad K \+ další číslo řady PK/);
+    expect(String(ws.getCell(4, plan).value)).toMatch(/Doklad K \+ další číslo číselné řady plateb kartou/);
 
     const edited = await edit(target, (sheet) => {
       sheet.getCell(3, plan).value = "1.1.2020 přepsáno uživatelem";
@@ -612,7 +612,7 @@ describe("column visibility contract", () => {
     expect(ws.getCell(2, colOf("targetDocument")).value).toBe("Doklad v POHODĚ");
     expect(ws.getCell(2, colOf("targetSymVar")).value).toBe("VS v POHODĚ");
     expect([3, 4, 5].map((r) => [ws.getCell(r, colOf("targetDocument")).value, ws.getCell(r, colOf("targetSymVar")).value])).toEqual([
-      ["0042026", "0042026"], ["Přidělí se z PK", "Přidělí se z PK"], [null, null]
+      ["0042026", "0042026"], ["Přidělí se z řady karet", "Přidělí se z řady karet"], [null, null]
     ]);
     const before = await readReviewWorkbook(target);
     const changed = await edit(target, (sheet) => { sheet.getCell(3, colOf("targetDocument")).value = "HACK"; sheet.getCell(3, colOf("targetSymVar")).value = "1"; });
@@ -625,7 +625,12 @@ describe("column visibility contract", () => {
       sheet.getCell(4, colOf("targetDocument")).value = "K + další č. PK";
       sheet.getCell(4, colOf("targetSymVar")).value = "další č. PK";
     });
-    expect((await readReviewWorkbook(legacy)).rows[1]!.targets).toMatchObject({ targetDocument: "Přidělí se z PK", targetSymVar: "Přidělí se z PK" });
+    const legacyPk = await edit(target, (sheet) => {
+      sheet.getCell(4, colOf("targetDocument")).value = "Přidělí se z PK";
+      sheet.getCell(4, colOf("targetSymVar")).value = "Přidělí se z PK";
+    });
+    expect((await readReviewWorkbook(legacyPk)).rows[1]!.targets).toMatchObject({ targetDocument: "Přidělí se z řady karet", targetSymVar: "Přidělí se z řady karet" });
+    expect((await readReviewWorkbook(legacy)).rows[1]!.targets).toMatchObject({ targetDocument: "Přidělí se z řady karet", targetSymVar: "Přidělí se z řady karet" });
     const without = await edit(target, (sheet) => { sheet.spliceColumns(colOf("targetDocument"), 2); });
     expect((await readReviewWorkbook(without)).rows.map((r) => r.data)).toEqual(before.rows.map((r) => r.data));
   });

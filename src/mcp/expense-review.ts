@@ -62,6 +62,8 @@ export const REVIEW_EDITABLE_FIELDS = [
   "sourcePdfPath", "sourcePages"
 ] as const;
 const EDITABLE = new Set<string>(REVIEW_EDITABLE_FIELDS);
+/** Optional explicit card number series (ID and/or prefix) kept for card commitments only. */
+const CARD_SERIES_SELECTOR_FIELDS = ["numberSeriesId", "numberSeries"];
 /** Read-only verified address-book ID column; a caller value is only a claim to verify. */
 const SUPPLIER_ID_FIELD = "partnerId";
 /** Editing any of these makes the resolved address-book ID stale. */
@@ -595,6 +597,16 @@ function draftData(tool: ReviewTool, input: Fields, vatPeriod: string): { data: 
       else if (!empty(value) && Number(value) !== 0) notes.push(SUPPLIER_TEXT.invalidClaim(text(value)));
       continue;
     }
+    if (CARD_SERIES_SELECTOR_FIELDS.includes(key)) {
+      // Optional unit-specific selector of the card number series; not a workbook column.
+      // The importer still validates its agenda (Ostatní závazky) and year.
+      if (empty(value)) continue;
+      const selector = key === "numberSeriesId" ? Number(value) : text(value).trim();
+      if (key === "numberSeriesId" ? !(Number.isSafeInteger(selector) && Number(selector) > 0) : !/^\S{1,5}$/.test(String(selector))) {
+        blocking = true; notes.push(REVIEW_TEXT.cardSeriesSelectorInvalid(key, text(value)));
+      } else data[key] = selector;
+      continue;
+    }
     if (!EDITABLE.has(key) && !["type", "sourceType", "vatPeriod", "intNote"].includes(key)) {
       if (!empty(value)) notes.push(REVIEW_TEXT.unsupportedField(key));
       continue;
@@ -629,6 +641,9 @@ function draftData(tool: ReviewTool, input: Fields, vatPeriod: string): { data: 
   const payment = reconcilePaymentMethod(tool, data, "cardPayment" in data ? coerce("cardPayment", data.cardPayment) : undefined);
   if (payment.conflict) { blocking = true; notes.push(payment.conflict); }
   if (payment.notes.length) { blocking = true; notes.push(...payment.notes); }
+  if (payment.data.cardPayment !== true) for (const key of CARD_SERIES_SELECTOR_FIELDS) if (key in payment.data) {
+    delete payment.data[key]; notes.push(REVIEW_TEXT.cardSeriesSelectorIgnored(key));
+  }
   // Text is shown exactly as written to POHODA (fuel -> PHM nafta / PHM benzín, also in a mixed text).
   if (!empty(payment.data.text)) payment.data.text = canonicalExpenseText(payment.data.text);
   return { data: payment.data, notes, issues, blocking };
@@ -694,7 +709,7 @@ function sameTarget(key: string, a: unknown, b: unknown): boolean {
 
 /**
  * mergeRow plus the two reviewed-preview contracts:
- * - Forma úhrady decides the card flag (PK numbering); an old "Platba kartou" column is
+ * - Forma úhrady decides the card flag (card-series numbering); an old "Platba kartou" column is
  *   still read and a contradiction blocks import.
  * - Visible cells show what POHODA receives. An edited target cell is mapped to its
  *   source field, the policy is re-run and the result must equal the edit; otherwise the
@@ -849,7 +864,7 @@ function targetLockReason(key: string, policy: Fields, tool: ReviewTool): string
   if (key.startsWith("targetDate") && policy.lateSource) return " (pozdní doklad: data jsou 1. den období DPH; původní data zůstávají v interní poznámce)";
   if (key === "targetDateKHDPH" && policy.taxMode === "nonTax") return " (PN nemá datum KH)";
   if (key === "targetDateAccounting" && tool === "create_cash_voucher") return " (pokladní doklad nemá účetní datum)";
-  if ((key === "targetDocument" || key === "targetSymVar") && policy.originalDocumentRule === "card-sequence") return " (číslo přidělí import z řady PK)";
+  if ((key === "targetDocument" || key === "targetSymVar") && policy.originalDocumentRule === "card-sequence") return " (číslo přidělí import z číselné řady pro platby kartou)";
   if (key === "targetDocument" && policy.originalDocumentRule === "omitted-at-or-below-threshold") return " (hotovost do 10 000 Kč je bez čísla dokladu)";
   if (key.startsWith("targetPrice") && policy.taxMode === "nonTax") return " (PN: celá částka je v Bez DPH / PN)";
   return "";
@@ -954,18 +969,23 @@ function sameValue(a: unknown, b: unknown, field?: string): boolean {
   return (a === null || typeof a !== "object") && (b === null || typeof b !== "object") && text(a) === text(b);
 }
 
+/** Planned Doklad/VS of a card commitment at or below the threshold (assigned by the importer). */
+const CARD_NUMBER_PLANNED = "assigned from the next number of the card series at import";
+
 function toolHeader(tool: ReviewTool, data: Fields): Fields {
   const header: Fields = {};
   for (const [key, value] of Object.entries(data)) if (!REVIEW_ONLY_KEYS.includes(key) && !key.startsWith("_")) header[key] = value;
   if (tool === "create_other_liability") header.type = "commitment";
   if (tool === "create_cash_voucher") header.type = "expense";
+  // A series selector only numbers card commitments; a row reviewed to another method never sends it.
+  if (header.cardPayment !== true) for (const key of CARD_SERIES_SELECTOR_FIELDS) delete header[key];
   return header;
 }
 
 /**
  * Pure validation with the shared policy. Card numbering uses a private placeholder
  * sequence; the K-number/symVar it would produce is never shown because the importer
- * reserves the real PK number at import time.
+ * reserves the real number of the unit's card series at import time.
  */
 function preflight(tool: ReviewTool, data: Fields): { ok: boolean; error?: string; code?: string; preview?: Fields } {
   const reject = (code: string, message: string): never => { throw new ReviewRowError(code, message); };
@@ -996,8 +1016,9 @@ function preflight(tool: ReviewTool, data: Fields): { ok: boolean; error?: strin
       priceNone: resolved.priceNone, priceLow: resolved.priceLow, priceLowVAT: resolved.priceLowVAT, priceHigh: resolved.priceHigh, priceHighVAT: resolved.priceHighVAT,
       price3: resolved.price3, price3VAT: resolved.price3VAT, roundingAmount: resolved.roundingAmount, roundingRule: policy.roundingRule, total: resolved.total,
       paymentType: resolved.paymentType, sourceVatBreakdown: policy.sourceVatBreakdown,
-      originalDocument: cardNumbered ? "assigned from the next PK number at import" : resolved.originalDocument,
-      symVar: cardNumbered ? "assigned from the next PK number at import" : resolved.symVar,
+      originalDocument: cardNumbered ? CARD_NUMBER_PLANNED : resolved.originalDocument,
+      symVar: cardNumbered ? CARD_NUMBER_PLANNED : resolved.symVar,
+      cardNumberSeries: header.cardPayment === true ? [text(header.numberSeries), header.numberSeriesId ? `ID ${header.numberSeriesId}` : ""].filter(Boolean).join(" / ") || "auto: the unit's single card series for Ostatní závazky in the VAT-period year" : undefined,
       originalDocumentRule: policy.originalDocumentRule,
       // Distinguishes a VS copied from the source from one derived by policy, so a
       // derived value is never presented as a source fact.

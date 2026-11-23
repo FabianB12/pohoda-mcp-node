@@ -12,9 +12,9 @@ upravené tabulky `inspect_expense_review` a pro schválený import `import_expe
 | Účetní jednotka | `databaseId` | Vždy konkrétní klient a rok z živého seznamu jednotek. |
 | Druh dokladu | `type` | Přijatá faktura; karetní nákup patří do ostatních závazků. |
 | Dodavatel | `partnerId`, jméno, IČO, DIČ, adresa | Dohledat, případně doplnit přes ARES, založit jen chybějící kontakt a ověřit vazbu na adresář. Nejasnou shodu dát ke kontrole. |
-| Evidenční číslo | `number` / číselná řada | Číslování POHODY; u karet se čte aktuální řada PK. |
+| Evidenční číslo | `number` / číselná řada | Číslování POHODY; u karet se čte skutečná karetní řada jednotky (např. PK26 nebo 26PK). |
 | Doklad dodavatele | `sourceDocumentNumber` → `originalDocument` | Podle zdroje. U malých karet a pokladních výdajů platí výjimky níže. |
-| Variabilní symbol | `sourceSymVar` → `symVar` | Podle zdroje; u malých karet pořadí řady PK. Zachovat počáteční nuly. |
+| Variabilní symbol | `sourceSymVar` → `symVar` | Podle zdroje; u malých karet pořadí karetní řady. Zachovat počáteční nuly. |
 | Text | `text` | Krátký popis, např. „Materiál“. Bez položek faktury a bez poznámek ke kontrole. |
 | Vystaveno | `sourceIssueDate` → `date` | Podle dokladu. U opožděného dokladu první den zpracovávaného měsíce. |
 | Datum DPH | `sourceTaxDate` → `dateTax` | Původní DUZP z dokladu; u opožděného dokladu první den zpracovávaného měsíce. |
@@ -43,8 +43,8 @@ upravené tabulky `inspect_expense_review` a pro schválený import `import_expe
   Původní data zůstávají dohledatelná. Skutečné datum hotovostní platby se zachová.
 - **Pokladní výdej:** pole Doklad jen při konečné částce **nad 10 000 Kč**.
   Částka 10 000,40 Kč zaokrouhlená k úhradě na 10 000 Kč má toto pole prázdné.
-- **Karetní ostatní závazek:** do 10 000 Kč včetně např. `PK26004 → K4 / VS 4`.
-  Nad limit zůstává řada PK, Doklad a VS se převezmou ze zdroje. Velký nákup
+- **Karetní ostatní závazek:** do 10 000 Kč včetně např. `PK26004 → K4 / VS 4`
+  nebo `26PK0042 → K42 / VS 42`. Nad limit zůstává karetní řada, Doklad a VS se převezmou ze zdroje. Velký nákup
   také spotřebuje pořadí řady.
 - **Kontrolní poznámky:** samostatný sloupec XLSX. Akce „Prověřit“ brání importu;
   „Vynechat“ řádek přeskočí. Před importem se načtou skutečně upravené buňky.

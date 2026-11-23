@@ -158,7 +158,7 @@ describe("ExpenseReviewService.prepare", () => {
     const out = await service.prepare({ databaseId: DB, vatPeriod: "2026-11", target: TARGET, documents: [{ tool: "create_other_liability", data: { taxMode: "taxable", classificationVAT: "PD", cardPayment: true, sourcePdfPath: pdfA, sourcePages: [1], partnerIco: "25596641", text: "Materiál", sourceIssueDate: "2026-10-05", sourceTaxDate: "2026-10-05", priceHigh: "100", priceHighVAT: "21", total: "121" } }] });
     const preview = out.rows[0].preview;
     expect(preview.sourceFacts).toMatchObject({ sourceIssueDate: "2026-10-05", sourceTaxDate: "2026-10-05", total: "121" });
-    expect(preview.planned).toMatchObject({ date: "2026-11-01", dateKHDPH: "2026-11-01", lateSource: true, originalDocument: "assigned from the next PK number at import", symVar: "assigned from the next PK number at import" });
+    expect(preview.planned).toMatchObject({ date: "2026-11-01", dateKHDPH: "2026-11-01", lateSource: true, originalDocument: "assigned from the next number of the card series at import", symVar: "assigned from the next number of the card series at import" });
     expect(JSON.stringify(out)).not.toMatch(/"K1"/);
   });
 

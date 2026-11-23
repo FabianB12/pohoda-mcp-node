@@ -58,7 +58,7 @@ const ISSUES: Record<string, (p: Params) => string> = {
   VAT_PERIOD_BEFORE_SOURCE: () => "Období DPH je dřív než datum dokladu; ověřte období.",
   DATE_PERIOD_MISMATCH: () => "Datum DPH je mimo období DPH nebo před datem dokladu.",
   DATE_INVALID: () => "Neplatné datum.",
-  CARD_NOT_COMMITMENT: () => "Číslování platby kartou (řada PK) platí jen pro Ostatní závazek.",
+  CARD_NOT_COMMITMENT: () => "Číslování platby kartou (číselná řada plateb kartou) platí jen pro Ostatní závazek.",
   CARD_RECEIPT_IN_CASH: () => CARD_RECEIPT_IN_CASH_TEXT,
   CARD_PAYMENT_TYPE_CONFLICT: () => "Platba kartou odporuje Formě úhrady.",
   FOREIGN_TAXABLE_SPLIT_UNSUPPORTED: () => "Doklad v cizí měně s DPH nelze přesně zapsat souhrnnými částkami; vyžaduje ruční kontrolu.",
@@ -82,8 +82,8 @@ const NOTICES: Record<string, (p: Params) => string> = {
   PARTNER_VAT_COUNTRY_DIFFERS: (p) => `DIČ ${p.dic ?? ""} je registrace ${p.dicCountry ?? ""}, země dodavatele je ${p.country ?? ""}; ověřte zemi a režim DPH.`
 };
 
-/** Client convention: a card receipt is an Ostatní závazek (Kartou, řada PK), never Pokladna. */
-export const CARD_RECEIPT_IN_CASH_TEXT = "Účtenka placená kartou patří do Ostatních závazků (Forma úhrady Kartou, číslování řady PK), ne do Pokladny jako hotovostní výdej. Připravte ji znovu jako Ostatní závazek; skutečná přijatá faktura placená kartou zůstává Přijatou fakturou.";
+/** Client convention: a card receipt is an Ostatní závazek (Kartou, card number series), never Pokladna. */
+export const CARD_RECEIPT_IN_CASH_TEXT = "Účtenka placená kartou patří do Ostatních závazků (Forma úhrady Kartou, číslování z řady plateb kartou), ne do Pokladny jako hotovostní výdej. Připravte ji znovu jako Ostatní závazek; skutečná přijatá faktura placená kartou zůstává Přijatou fakturou.";
 
 const GENERIC_ISSUE = "Zdrojové údaje nejsou úplné nebo si odporují; ověřte doklad.";
 
@@ -113,6 +113,8 @@ export const REVIEW_TEXT = {
   supplierName: (source: string, registry: string) => `Název dodavatele neodpovídá ARES (doklad: ${source}; registr: ${registry}); ověřte IČO.`,
   registryCountry: (country: string, dicCountry: string, dic: string) => `Země z registru podle IČO (${country}) se liší od DIČ ${dic} (${dicCountry}); ověřte zemi a IČO podle dokladu.`,
   unsupportedField: (field: string) => `Pole ${field} není součástí kontroly a bylo ignorováno.`,
+  cardSeriesSelectorInvalid: (field: string, value: string) => `Neplatná volba číselné řady plateb kartou (${field} = ${value}); zadejte ID nebo prefix skutečné řady Ostatních závazků.`,
+  cardSeriesSelectorIgnored: (field: string) => `Pole ${field} volí číselnou řadu jen pro platbu kartou v Ostatních závazcích a bylo ignorováno.`,
   vatPeriodReplaced: (given: string, period: string) => `Období DPH dokladu ${given} nahrazeno obdobím kontroly ${period}; potvrďte.`,
   notExpense: (type: string) => `Typ faktury ${type} není výdaj; připravte novou kontrolu jako Přijatou fakturu nebo Ostatní závazek.`,
   historyTextTooLong: (max: number) => `Text z historie je delší než ${max} znaků a nebyl použit; zadejte krátký text.`,

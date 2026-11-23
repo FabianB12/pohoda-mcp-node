@@ -129,7 +129,7 @@ describe("reviewed preview of invalid cash and card rows", () => {
     expect(cash.reviewNotes).toBe("Součet základů a DPH 2 400,00 se zaokrouhlením -0,30 dává 2 399,70, ale Celkem je 2 400,00; ověřte zaokrouhlení a částku k úhradě na dokladu.");
     expect(String(cash.plannedImport)).toMatch(/^Import zatím nelze – důvod je v poznámce\.\nDatum 12\.10\.2026, DPH 12\.10\.2026, KH 12\.10\.2026, úhrada 12\.10\.2026/);
     const card = await cells("PK1");
-    expect(card).toMatchObject({ text: "PHM benzín", classificationVAT: "PD", targetDate: "2026-10-05", targetDocument: "Přidělí se z PK", targetSymVar: "Přidělí se z PK",
+    expect(card).toMatchObject({ text: "PHM benzín", classificationVAT: "PD", targetDate: "2026-10-05", targetDocument: "Přidělí se z řady karet", targetSymVar: "Přidělí se z řady karet",
       targetPriceHigh: 1757.35, targetPriceHighVAT: 369.04, targetRounding: null, targetTotal: 2126.4 });
     expect(card.reviewNotes).toBe("Součet částek 2 126,39 neodpovídá částce Celkem 2 126,40; ověřte částky na dokladu.");
     for (const row of [cash, card]) for (const key of ["reviewNotes", "plannedImport"]) expect(String(row[key])).not.toMatch(codesIn);

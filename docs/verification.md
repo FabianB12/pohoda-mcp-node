@@ -292,3 +292,18 @@ responses are matched by item ID, with tests for missing/reordered/duplicate ite
 and rejection versus created-ID conflicts. The review retains the uncertain-write
 lock and prevents changes to the source identity of already-created rows during a
 retry. No client accounting records were written for these changes.
+
+### Client-specific card numbering
+
+Card commitment numbering now resolves the real numericalSeries from the selected
+unit and year, including PK26, 26PK and explicitly selected prefixes/IDs. The
+counter's padding and the highest used number are retained. The annual legacy
+layout PK + YYNNN still yields KN/VS N; permanent PK counters are not split.
+Already-created cards keep their stored number and are never recreated on retry.
+An invalid explicit selector is rejected on verification-only retries too.
+
+Offline tests cover unrelated/wrong-year/wrong-agenda series, ambiguous choices,
+explicit selection, interleaved small/large purchases, partial retries and the
+numberRequested-only XML contract. The real Revital Agro ID 194 export and the
+Windows operator's local uncommitted patch were not available for replay. No
+Windows process was restarted and no client records were written for this change.
