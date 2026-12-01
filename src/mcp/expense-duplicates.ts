@@ -7,7 +7,7 @@ import type { TransportOptions } from "../pohoda/transport.js";
 import { DEFAULT_PDF_ARCHIVE_MAX_BYTES } from "../pohoda/pdf-archive.js";
 import { companyKey, normalizeDic, normalizeIco } from "../registry/czech-registry.js";
 import { moneyValue, sumHomeCurrency, toMinorUnits } from "../pohoda/money.js";
-import { expenseIdentityCandidates, retryMarker, retryMarkersIn, scanExpenseAgendas } from "./expense-import.js";
+import { expenseIdentityCandidates, retryMarker, retryMarkersIn, sameReferenceDifferences, scanExpenseAgendas } from "./expense-import.js";
 import type { ReviewTool } from "./review-contract.js";
 
 type Fields = Record<string, any>;
@@ -22,6 +22,8 @@ export type DuplicateMatch = {
   date: string;
   total?: number;
   currency: string;
+  /** Same supplier+number POHODA record whose facts positively differ: total, currency, date, otherSource. */
+  differs?: string[];
 };
 export type PreviewDuplicateCheck = {
   status: "clear" | "possible" | "incomplete";
@@ -34,7 +36,7 @@ export type DuplicateDraft = { rowId: string; tool: ReviewTool; data: Fields };
 type Candidate = {
   data: Fields; agenda: string; type: string; id?: string; rowId?: string;
   number: string; reference: string; dates: string[]; total: number | undefined; currency: string;
-  keys: string[]; markers: string[]; extId?: string; extSystem?: string; pdfKey?: string;
+  keys: string[]; markers: string[]; strongMarkers?: string[]; extId?: string; extSystem?: string; pdfKey?: string; raw?: Fields;
 };
 const groups = [{ agenda: "invoice", subType: "receivedInvoice" }, { agenda: "invoice", subType: "commitment" }, { agenda: "voucher", subType: "" }];
 export const PREVIEW_DUPLICATE_PAGE_SIZE = 2_000;
@@ -86,7 +88,14 @@ export async function checkPreviewDuplicates(client: Pick<PohodaClient, "listRec
     const matches: DuplicateMatch[] = [];
     for (const candidate of candidates) {
       const reason = matchReason(row, candidate);
-      if (reason) matches.push(toMatch(candidate, reason, "pohoda"));
+      if (!reason) continue;
+      const match = toMatch(candidate, reason, "pohoda");
+      // The reviewer sees whether a same-reference record is a retry or a different document.
+      if (reason === "reference" && candidate.raw) {
+        const differs = sameReferenceDifferences(row.data, candidate.raw, row.markers);
+        if (differs.length) match.differs = differs;
+      }
+      matches.push(match);
     }
     for (const candidate of incoming) {
       if (candidate === row) continue;
@@ -133,11 +142,14 @@ function fromDraft(row: DuplicateDraft, hash?: string): Candidate {
   if (h.partnerIco) { const ico = normalizeIco(h.partnerIco); if (ico.ok) h.partnerIco = ico.ico; }
   const type = row.tool === "create_cash_voucher" ? "expense" : row.tool === "create_other_liability" ? "commitment" : h.type || "receivedInvoice";
   const pages = Array.isArray(h.sourcePages) ? [...new Set<number>(h.sourcePages)].filter((p) => Number.isInteger(p) && p > 0).sort((a, b) => a - b) : [];
-  const markers = hash && pages.length ? ["receivedInvoice", "commitment", "expense"].flatMap((kind) => {
-    const identity = expenseIdentityCandidates({ ...h, type: kind, sourcePdfSha256: hash, sourcePages: pages });
-    return identity.candidates.map((id) => retryMarker("pohoda-mcp-expenses", id));
-  }) : h.sourceDocumentNumber ? expenseIdentityCandidates({ ...h, type }).candidates.map((id) => retryMarker("pohoda-mcp-expenses", id)) : [];
-  return { data: h, agenda: type === "expense" ? "voucher" : "invoice", type, rowId: row.rowId, number: scalar(h.sourceDocumentNumber), reference: reference(h.sourceDocumentNumber), dates: dateValues(h), total: amount(h.total), currency: scalar(h.currency).toUpperCase() || "CZK", keys: supplierKeys(h), markers, ...(hash && pages.length ? { pdfKey: `${hash}|${pages.join(",")}` } : {}) };
+  const identities = hash && pages.length ? ["receivedInvoice", "commitment", "expense"].map((kind) => expenseIdentityCandidates({ ...h, type: kind, sourcePdfSha256: hash, sourcePages: pages }))
+    : h.sourceDocumentNumber ? [expenseIdentityCandidates({ ...h, type })] : [];
+  const marker = (id: string) => retryMarker("pohoda-mcp-expenses", id);
+  // Only a strong identity (same PDF+pages, fact-bound manual identity) is "the same source
+  // document"; a legacy supplier+number marker is a same-reference match to review.
+  const markers = identities.flatMap((identity) => identity.candidates.map(marker));
+  const strongMarkers = identities.map((identity) => marker(identity.extId));
+  return { data: h, agenda: type === "expense" ? "voucher" : "invoice", type, rowId: row.rowId, number: scalar(h.sourceDocumentNumber), reference: reference(h.sourceDocumentNumber), dates: dateValues(h), total: amount(h.total), currency: scalar(h.currency).toUpperCase() || "CZK", keys: supplierKeys(h), markers, strongMarkers, ...(hash && pages.length ? { pdfKey: `${hash}|${pages.join(",")}` } : {}) };
 }
 
 function fromStored(raw: Fields, agenda: string, type: string): Candidate {
@@ -151,7 +163,7 @@ function fromStored(raw: Fields, agenda: string, type: string): Candidate {
   const internalCardReference = type === "commitment" && /^K\d+$/i.test(scalar(h.originalDocument))
     && /^PK/i.test(scalar(h.number?.numberRequested ?? h.number?.ids));
   const sourceDates = [...scalar(h.intNote).matchAll(/(?:vystaveno|DUZP|uhrazeno)\s+(\d{4}-\d{2}-\d{2})/g)].map((m) => m[1]!);
-  return { data, agenda, type, id: scalar(h.id), number: scalar(h.number?.numberRequested ?? h.number?.ids), reference: internalCardReference ? "" : reference(h.originalDocument), dates: [...new Set([...dateValues(h), ...sourceDates])], total, currency: scalar(summary.foreignCurrency?.currency?.ids).toUpperCase() || "CZK", keys: supplierKeys(data), markers: retryMarkersIn(h.intNote), extId: scalar(h.extId?.ids), extSystem: scalar(h.extId?.exSystemName) };
+  return { raw, data, agenda, type, id: scalar(h.id), number: scalar(h.number?.numberRequested ?? h.number?.ids), reference: internalCardReference ? "" : reference(h.originalDocument), dates: [...new Set([...dateValues(h), ...sourceDates])], total, currency: scalar(summary.foreignCurrency?.currency?.ids).toUpperCase() || "CZK", keys: supplierKeys(data), markers: retryMarkersIn(h.intNote), extId: scalar(h.extId?.ids), extSystem: scalar(h.extId?.exSystemName) };
 }
 
 function amount(value: any): number | undefined {
@@ -168,7 +180,9 @@ function sameSupplier(a: Candidate, b: Candidate): boolean {
   return a.keys.some((key) => b.keys.includes(key));
 }
 function matchReason(a: Candidate, b: Candidate): DuplicateMatch["reason"] | undefined {
-  if ((a.pdfKey && a.pdfKey === b.pdfKey) || a.markers.some((m) => b.markers.includes(m)) || (b.extId && a.markers.includes(retryMarkerSafe(b.extSystem, b.extId)))) return "identity";
+  const strong = a.strongMarkers ?? a.markers;
+  if ((a.pdfKey && a.pdfKey === b.pdfKey) || strong.some((m) => b.markers.includes(m)) || (b.extId && strong.includes(retryMarkerSafe(b.extSystem, b.extId)))) return "identity";
+  if (a.markers.some((m) => b.markers.includes(m)) || (b.extId && a.markers.includes(retryMarkerSafe(b.extSystem, b.extId)))) return "reference";
   if (!sameSupplier(a, b)) return undefined;
   if (a.reference && a.reference === b.reference) return "reference";
   if ((!a.reference || !b.reference) && a.total !== undefined && a.total === b.total && a.currency === b.currency && a.dates.some((date) => b.dates.includes(date))) return "amount_date";
@@ -181,8 +195,11 @@ function toMatch(row: Candidate, reason: DuplicateMatch["reason"], location: Dup
 function describeMatch(match: DuplicateMatch): string {
   const where = match.location === "batch" ? `řádek ${match.rowId} této dávky` : `POHODA ${match.type} #${match.id}${match.number ? ` (${match.number})` : ""}`;
   const reason = match.reason === "identity" ? "stejný zdrojový doklad" : match.reason === "reference" ? "stejný dodavatel a číslo dokladu" : "stejný dodavatel, částka, měna a datum; možná shoda";
-  return `Možná duplicita: ${where} — ${reason}${match.date ? `, datum ${match.date}` : ""}${match.total !== undefined ? `, ${match.total.toFixed(2)} ${match.currency}` : ""}.`;
+  const differs = match.differs?.length ? ` Liší se: ${match.differs.map((d) => DIFFERENCE_LABELS[d] ?? d).join(", ")}; pokud jde o jiný doklad, změňte stav na Importovat a založí se samostatně.` : "";
+  return `Možná duplicita: ${where} — ${reason}${match.date ? `, datum ${match.date}` : ""}${match.total !== undefined ? `, ${match.total.toFixed(2)} ${match.currency}` : ""}.${differs}`;
 }
+
+const DIFFERENCE_LABELS: Record<string, string> = { total: "částka", currency: "měna", date: "datum", otherSource: "jiný zdrojový doklad" };
 
 /** Compact reviewer label. Full evidence stays in the manifest/tool result. */
 export function duplicateReviewNote(check?: PreviewDuplicateCheck): string {

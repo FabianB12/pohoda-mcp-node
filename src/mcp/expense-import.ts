@@ -205,7 +205,15 @@ export function verifyExpense(header: Fields, raw: Fields, kind: "invoice" | "vo
     }
   }
   const partnerId = Number(identityOf(raw).id || 0);
-  if (!partnerId || partnerId !== Number(header.partnerId)) differences.push({ field: "partnerId", expected: header.partnerId, actual: partnerId });
+  if (header._inlineSupplier) {
+    // Reviewed supplier without an address-book link: no ID; inline facts exactly as reviewed.
+    if (partnerId) differences.push({ field: "partnerId", expected: "", actual: partnerId });
+    const address = addressOf(raw);
+    for (const [field, stored] of [["partnerName", "company"], ["partnerStreet", "street"], ["partnerCity", "city"], ["partnerZip", "zip"]] as const) {
+      if (text(header[field]).trim() !== text(address[stored]).trim()) differences.push({ field, expected: header[field] ?? "", actual: address[stored] ?? "" });
+    }
+    compare("partnerCountry", header.partnerCountry, address.country?.ids ?? address.country);
+  } else if (!partnerId || partnerId !== Number(header.partnerId)) differences.push({ field: "partnerId", expected: header.partnerId, actual: partnerId });
   if (header.partnerIco) compare("partnerIco", header.partnerIco, addressOf(raw).ico);
   if (header.partnerDic) compare("partnerDic", header.partnerDic, addressOf(raw).dic);
   const money = (field: string, expected: any, actual: any) => {
@@ -233,11 +241,43 @@ export function verifyExpense(header: Fields, raw: Fields, kind: "invoice" | "vo
   return differences;
 }
 
+/**
+ * Code-approved exceptions for rows of an approved, hash-inspected review workbook.
+ *
+ * Only ExpenseReviewService.importReviewed builds this, from rows whose reviewed action is
+ * import (Importovat) in the exact workbook version approved with approved=true. It is a
+ * programmatic argument, never a header field or an MCP tool parameter, so direct create
+ * tools, batch_write or raw XML cannot carry it. It authorizes exactly two decisions that
+ * need a human review and nothing else (arithmetic, dates, PDFs, XML validity and claimed
+ * address-book IDs are validated as usual):
+ * - a supplier without address-book ID, IČO or DIČ that the address book does not resolve
+ *   is written without an address-book link: inline reviewed name/address, or no
+ *   partnerIdentity when the row has no supplier facts at all. No contact is created and
+ *   no registry data is added at import.
+ * - an existing POHODA record with the same supplier and source number whose facts
+ *   positively differ (total/currency/dates) or that carries another MCP-ID is a distinct
+ *   document, created only when the reviewed preview listed that record as a possible
+ *   duplicate of this row (reviewedDuplicateIds). A same MCP-ID / same PDF+pages marker
+ *   is always the same document and is never created again.
+ */
+export type ReviewRowApproval = { reviewedDuplicateIds: string[]; previousRecordIds?: number[] };
+export type ReviewApproval = { reviewId: string; workbookSha256: string; rows: Record<string, ReviewRowApproval> };
+
+/** Pre-write rejection: a same supplier+number record differs but the reviewer did not see it. */
+export class SameReferenceError extends Error {
+  readonly writeAttempted = false;
+  readonly code = "SAME_REFERENCE_UNREVIEWED";
+  constructor(public readonly referenceIssues: Fields[]) {
+    super(`Doklad se stejným dodavatelem a číslem už v POHODĚ je, ale liší se (${referenceIssues.map((i) => `${i.rowId}: #${i.existingId} ${i.reasons.join(", ")}`).join("; ")}). Nic nebylo zapsáno. Připravte kontrolu znovu (obnoví kontrolu duplicit), posuďte shodu a teprve schválený řádek Importovat se založí jako samostatný doklad.`);
+    this.name = "SameReferenceError";
+  }
+}
+
 /** One instance per server; the queue covers lookup, numbering and write/read-back, not just an XML process. */
 export class ExpenseImporter {
   constructor(private readonly client: PohodaClient, private readonly registry: CzechRegistryClient | null, private readonly pdfArchive: Pick<PdfArchive, "archive"> = new PdfArchive()) {}
 
-  async run(operations: WriteBatchOperation[], dataPackId: string, target: TransportOptions): Promise<Fields> {
+  async run(operations: WriteBatchOperation[], dataPackId: string, target: TransportOptions, approval?: ReviewApproval): Promise<Fields> {
     const key = text(target.databaseOverride || this.client.getDatabase());
     const previous = queues.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -246,7 +286,7 @@ export class ExpenseImporter {
     queues.set(key, tail);
     await previous.catch(() => {});
     const progress = { writeAttempted: false };
-    try { return await this.execute(operations, dataPackId, target, progress); }
+    try { return await this.execute(operations, dataPackId, target, progress, approval); }
     catch (error) {
       const failure = error instanceof Error && Object.isExtensible(error) ? error : new Error(String(error));
       if (!("writeAttempted" in failure)) Object.assign(failure, { writeAttempted: progress.writeAttempted });
@@ -255,9 +295,11 @@ export class ExpenseImporter {
     finally { release(); if (queues.get(key) === tail) queues.delete(key); }
   }
 
-  private async execute(input: WriteBatchOperation[], dataPackId: string, target: TransportOptions, progress: { writeAttempted: boolean }): Promise<Fields> {
+  private async execute(input: WriteBatchOperation[], dataPackId: string, target: TransportOptions, progress: { writeAttempted: boolean }, approval?: ReviewApproval): Promise<Fields> {
     const ops = structuredClone(input);
     const expenses = ops.filter(isExpenseOperation);
+    const approvedRow = (op: WriteBatchOperation): ReviewRowApproval | undefined => op.requestId ? approval?.rows?.[text(op.requestId)] : undefined;
+    const noSupplierIdentifier = (h: Fields) => !(Number(h.partnerId) > 0) && !text(h.partnerIco).trim() && !text(h.partnerDic).trim();
     for (const op of expenses) {
       if (op.items.length) throw new Error("Expense imports require summary amounts and no invoice items.");
       if (op.header.sourceType !== "manual" && !op.header.sourcePdfPath) throw new Error("PDF imports require sourcePdfPath so the source can be archived and linked. Set sourceType=manual only for documents not imported from a PDF.");
@@ -284,8 +326,11 @@ export class ExpenseImporter {
         if (checked) h.partnerDic = checked.normalized;
       }
       // Reject arithmetic/date errors before any supplier writes; numbering is resolved below.
+      // A reviewed row without supplier identifiers is imported as reviewed: no registry
+      // search by name at import can add an identity the reviewer never saw.
       const lookup = Number(h.partnerId) > 0 && ["taxable", "nonTax"].includes(h.taxMode)
         ? { status: "existing", supplier: {} } as Fields
+        : approvedRow(op) && noSupplierIdentifier(h) ? { status: "reviewed", supplier: {} } as Fields
         : await lookupSupplierRegistry(this.registry, { ico: h.partnerIco, dic: h.partnerDic, name: h.partnerName, street: h.partnerStreet, city: h.partnerCity, zip: h.partnerZip, country: h.partnerCountry });
       if (lookup.status === "ambiguous") throw new Error(`Supplier requires review: ${JSON.stringify(lookup)}`);
       if (lookup.status === "matched") {
@@ -332,6 +377,10 @@ export class ExpenseImporter {
         if (resolution.status === "verified" || resolution.status === "resolved") {
           h._addressRecord = resolution.record;
           h.partnerId = resolution.record!.id;
+        } else if (resolution.status === "missingIdentifier" && approvedRow(op) && noSupplierIdentifier(h)) {
+          // Reviewed exception: no address-book link and no contact; inline facts stay as reviewed.
+          delete h.partnerId;
+          h._inlineSupplier = true;
         } else if (resolution.status === "new") {
           delete h.partnerId;
           if (h._requireExistingSupplier) issues.push({ ...supplierEvidence(rowId, h, resolution), code: "SUPPLIER_NOT_FOUND", message: "Dodavatel není v adresáři POHODY a zakládání adres je vypnuto (createAddress=false)." });
@@ -341,6 +390,7 @@ export class ExpenseImporter {
       if (issues.length) throw new SupplierIdentityError(issues);
       for (const op of expenses) {
         const h = op.header;
+        if (h._inlineSupplier) continue;
         const contactKey = h._addressRecord ? `id:${h._addressRecord.id}` : h.partnerIco ? `ico:${h.partnerIco}` : `dic:${dicKey(h.partnerDic)}`;
         // New contacts sharing IČO or DIČ become one contact; existing records are keyed by their verified ID.
         const prior = contacts.get(contactKey) ?? (h._addressRecord ? undefined : [...contacts.values()].find((plan) => !plan.record
@@ -395,7 +445,8 @@ export class ExpenseImporter {
       }
     }
     for (const op of expenses) {
-      const plan = contacts.get(op.header._contactKey)!;
+      const plan = contacts.get(op.header._contactKey);
+      if (!plan) { op.header._supplierIdentity = "inline"; continue; }
       for (const field of ["partnerIco", "partnerDic", "partnerName", "partnerStreet", "partnerCity", "partnerZip"]) if (!op.header[field] && plan.header[field]) op.header[field] = plan.header[field];
       op.header._supplierIdentity = op.header.partnerIco ? `ico:${op.header.partnerIco}` : op.header.partnerDic ? `dic:${normalizeDic(op.header.partnerDic)?.normalized || op.header.partnerDic}` : `id:${plan.id}`;
     }
@@ -441,10 +492,10 @@ export class ExpenseImporter {
       replaceHeader(op.header, normalized);
       const sourceKey = op.header.sourceDocumentNumber || (!op.header.cardPayment ? op.header.originalDocument : "") || (op.header.sourcePdfSha256 ? `pdf:${op.header.sourcePdfSha256}:${JSON.stringify(op.header.sourcePages)}` : "");
       if (!sourceKey && !op.header.extId) throw new Error("A source document number, explicit external ID, or archived PDF/page identity is required for safe expense retries.");
-      const plan = contacts.get(op.header._contactKey)!;
-      const identity = expenseIdentityCandidates(op.header, plan.id);
+      const identity = expenseIdentityCandidates(op.header, contacts.get(op.header._contactKey)?.id);
       op.header.extId = identity.extId;
       op.header._externalIdCandidates = identity.candidates;
+      op.header._weakIdCandidates = identity.weak;
       op.header.extSystemName ||= "pohoda-mcp-expenses";
       // Validate early: every candidate must form a verifiable marker.
       for (const candidate of op.header._externalIdCandidates as string[]) retryMarker(op.header.extSystemName, candidate);
@@ -474,28 +525,63 @@ export class ExpenseImporter {
         if (!scanned.has(key)) scanned.set(key, await this.scanAgenda(group.agenda, group.subType, window, target));
       }
       const claimed = new Map<string, ExpenseOperation>();
+      const unreviewed: Fields[] = [];
       for (const op of expenses) {
         const group = groupOf(op), rows = scanned.get(`${group.agenda}|${group.subType}`)!;
         const system = text(op.header.extSystemName);
+        const weakIds = new Set<string>(op.header._weakIdCandidates ?? []);
         const candidates = new Map((op.header._externalIdCandidates as string[]).map((extId) => [retryMarker(system, extId), extId]));
+        // Strong identity (MCP-ID of the same PDF+pages, explicit extId or fact-bound manual
+        // identity) always means the same document. A weak legacy supplier+number marker or a
+        // marker-less record with the same supplier and number is the same document only while
+        // its facts do not positively differ.
         const hits = new Map<number, { row: Fields; extId: string; via: string }>();
+        const sameReference = new Map<number, { row: Fields; extId: string; via: string }>();
         for (const row of rows) {
           const h = headerOf(row), id = Number(h.id);
           const marker = retryMarkersIn(h.intNote).find((m) => candidates.has(m));
-          if (marker) { hits.set(id, { row, extId: candidates.get(marker)!, via: "retryMarker" }); continue; }
+          if (marker) { (weakIds.has(candidates.get(marker)!) ? sameReference : hits).set(id, { row, extId: candidates.get(marker)!, via: "retryMarker" }); continue; }
           const exported = text(h.extId?.ids);
-          if (exported && text(h.extId?.exSystemName) === system && [...candidates.values()].includes(exported)) hits.set(id, { row, extId: exported, via: "extId" });
+          if (exported && text(h.extId?.exSystemName) === system && [...candidates.values()].includes(exported)) (weakIds.has(exported) ? sameReference : hits).set(id, { row, extId: exported, via: "extId" });
         }
         if (hits.size > 1) throw new Error(`Several POHODA records (IDs ${[...hits.keys()].join(", ")}) carry the retry identity of ${op.header.sourceDocumentNumber || op.header.extId}; review duplicates. No records were created.`);
         let hit = [...hits.values()][0];
-        if (!hit && op.header.sourceDocumentNumber) {
+        // A changed manual amount/date changes its fact-bound marker, but not the
+        // identity of a row already imported through this review. Prefer its known
+        // live record; verification reports edits instead of creating a second invoice.
+        if (!hit) {
+          const previousIds = new Set(approvedRow(op)?.previousRecordIds ?? []);
+          const previous = rows.filter((row) => previousIds.has(Number(headerOf(row).id)));
+          if (previous.length > 1) throw new Error("Several existing records belong to this reviewed row; review required.");
+          if (previous[0]) hit = { row: previous[0], extId: text(op.header.extId), via: "reviewHistory" };
+        }
+        if (!hit && (op.header.sourceDocumentNumber || sameReference.size)) {
           // Documents entered manually (or by older imports) without a marker.
           const supplierId = Number(contacts.get(op.header._contactKey)?.id);
-          const manual = rows.filter((row) => text(headerOf(row).originalDocument) === text(op.header.sourceDocumentNumber)
-            && ((supplierId > 0 && Number(identityOf(row).id) === supplierId)
-              || (op.header.partnerIco && text(addressOf(row).ico) === text(op.header.partnerIco))));
-          if (manual.length > 1) throw new Error("Several existing documents have the same supplier and source number; review required.");
-          if (manual[0]) hit = { row: manual[0], extId: text(op.header.extId), via: "sourceDocument" };
+          if (op.header.sourceDocumentNumber) for (const row of rows) {
+            const id = Number(headerOf(row).id);
+            if (sameReference.has(id) || text(headerOf(row).originalDocument) !== text(op.header.sourceDocumentNumber)) continue;
+            if ((supplierId > 0 && Number(identityOf(row).id) === supplierId) || (op.header.partnerIco && text(addressOf(row).ico) === text(op.header.partnerIco))) {
+              sameReference.set(id, { row, extId: text(op.header.extId), via: "sourceDocument" });
+            }
+          }
+          const same: Array<{ row: Fields; extId: string; via: string }> = [];
+          const distinct: Fields[] = [];
+          for (const [id, entry] of sameReference) {
+            const reasons = sameReferenceDifferences(op.header, entry.row, [...candidates.keys()]);
+            if (!reasons.length) same.push(entry);
+            else distinct.push({ existingId: String(id), number: text(headerOf(entry.row).number?.numberRequested ?? headerOf(entry.row).number?.ids), reasons });
+          }
+          if (same.length > 1) throw new Error("Several existing documents have the same supplier and source number; review required.");
+          if (same[0]) hit = same[0];
+          else if (distinct.length) {
+            // A distinct document is created only when the reviewer saw this exact record as a
+            // possible duplicate of the row in the approved preview and still chose Importovat.
+            const reviewed = new Set(approvedRow(op)?.reviewedDuplicateIds ?? []);
+            const missing = distinct.filter((d) => !reviewed.has(d.existingId));
+            if (missing.length) unreviewed.push(...missing.map((d) => ({ rowId: text(op.requestId), sourceDocumentNumber: text(op.header.sourceDocumentNumber), ...d })));
+            else op.header._distinctFrom = distinct;
+          }
         }
         if (!hit) continue;
         const id = Number(headerOf(hit.row).id), claimKey = `${group.agenda}|${id}`, other = claimed.get(claimKey);
@@ -505,6 +591,7 @@ export class ExpenseImporter {
         matchedBy.set(op, hit.via);
         op.header.extId = hit.extId;
       }
+      if (unreviewed.length) throw new SameReferenceError(unreviewed);
     }
 
     // Resolve the unit's real card series (any prefix: PK26, 26PK, ...), including positions
@@ -577,7 +664,10 @@ export class ExpenseImporter {
         plan.id = Number(headerOf(rows[0]!).id);
       });
     }
-    for (const op of expenses) op.header.partnerId = contacts.get(op.header._contactKey)!.id;
+    for (const op of expenses) {
+      const plan = contacts.get(op.header._contactKey);
+      if (plan) op.header.partnerId = plan.id; else delete op.header.partnerId;
+    }
     const pending = ops.filter((op) => !existing.has(op) && !suppliedContacts.has(op));
     const pendingPackId = subsetId("docs", pending.map((op) => isExpenseOperation(op) ? op.header.extId : op));
     let response;
@@ -609,7 +699,7 @@ export class ExpenseImporter {
       }
       const outcome = outcomes[offset++]!;
       const item = outcome.item;
-      const result: Fields = { requestId: op.requestId, tool: op.tool, ...(isExpenseOperation(op) ? { registry: op.header._registry, pdf: pdfResult(op.header) } : {}), ok: outcome.outcome === "created", outcome: outcome.outcome, responseItemId: outcome.expectedItemId, state: item?.state ?? (outcome.outcome === "rejected" ? "error" : "missing"), producedDetails: item?.data.producedDetails, importDetails: item?.data.importDetails };
+      const result: Fields = { requestId: op.requestId, tool: op.tool, ...(isExpenseOperation(op) ? { registry: op.header._registry, pdf: pdfResult(op.header), ...(op.header._distinctFrom ? { distinctFromSameReference: op.header._distinctFrom } : {}), ...(op.header._inlineSupplier ? { supplier: { linked: false, inline: Boolean(op.header.partnerName) } } : {}) } : {}), ok: outcome.outcome === "created", outcome: outcome.outcome, responseItemId: outcome.expectedItemId, state: item?.state ?? (outcome.outcome === "rejected" ? "error" : "missing"), producedDetails: item?.data.producedDetails, importDetails: item?.data.importDetails };
       results.push(result);
       if (isExpenseOperation(op)) {
         const id = outcome.id;
@@ -654,19 +744,65 @@ export class ExpenseImporter {
 }
 
 
-/** Stable identity shared by preview duplicate checks and the actual importer. */
-export function expenseIdentityCandidates(header: Fields, partnerId?: number): { extId: string; candidates: string[] } {
+/**
+ * Stable identity shared by preview duplicate checks and the actual importer.
+ *
+ * Strong primary: the original PDF hash + pages, or for a manual (non-PDF) source the
+ * supplier, type, source number, issue date, total and currency, so two genuinely different
+ * documents with the same supplier and number never share an identity. `weak` lists legacy
+ * supplier+type+number identities (older manual imports and PDF rows); a record carrying one
+ * is the same document only while its stored facts agree (see sameReferenceDifferences).
+ */
+export function expenseIdentityCandidates(header: Fields, partnerId?: number): { extId: string; candidates: string[]; weak: string[] } {
   const sourceKey = header.sourceDocumentNumber || (!header.cardPayment ? header.originalDocument : "")
     || (header.sourcePdfSha256 ? `pdf:${header.sourcePdfSha256}:${JSON.stringify(header.sourcePages)}` : "");
-  if (header.extId) return { extId: text(header.extId), candidates: [text(header.extId)] };
+  if (header.extId) return { extId: text(header.extId), candidates: [text(header.extId)], weak: [] };
   const identities = [...new Set([
     header.partnerIco ? `ico:${header.partnerIco}` : "",
     header.partnerDic ? `dic:${normalizeDic(header.partnerDic)?.normalized || header.partnerDic}` : "",
     Number(partnerId ?? header.partnerId) > 0 ? `id:${partnerId ?? header.partnerId}` : ""
   ].filter(Boolean))];
   const hash = (identity: string, key = sourceKey) => createHash("sha256").update(JSON.stringify([identity, header.type, key])).digest("hex").slice(0, 32);
-  const primary = header.sourcePdfSha256 ? hash("pdf", `${header.sourcePdfSha256}:${header.sourcePages.join(",")}`) : hash(identities[0] ?? "");
-  return { extId: primary, candidates: [...new Set([primary, ...identities.map((identity) => hash(identity))])] };
+  const weak = [...new Set(identities.map((identity) => hash(identity)))];
+  const manualSupplier = identities[0] ?? (header.partnerName ? `name:${companyKey(header.partnerName)}` : "");
+  const primary = header.sourcePdfSha256 ? hash("pdf", `${header.sourcePdfSha256}:${header.sourcePages.join(",")}`) : hash(manualSupplier, JSON.stringify(["manual", sourceKey, ...manualFacts(header)]));
+  return { extId: primary, candidates: [...new Set([primary, ...weak])], weak: weak.filter((id) => id !== primary) };
+}
+
+function minorOrUndefined(value: unknown): number | undefined {
+  try { const v = moneyValue(value as any); return v === undefined || v === null || v === "" ? undefined : toMinorUnits(v as string | number); } catch { return undefined; }
+}
+const isoDate = (v: unknown): string => /^\d{4}-\d{2}-\d{2}$/.test(text(v).trim()) ? text(v).trim() : "";
+
+/** Distinguishing facts of a manual source: issue date, payable total, currency. */
+function manualFacts(header: Fields): string[] {
+  const total = minorOrUndefined(header.total ?? header.currencyPriceSum);
+  return [isoDate(header.sourceIssueDate) || isoDate(header.date), total === undefined ? "" : String(total), text(header.currency).toUpperCase() || "CZK"];
+}
+
+/**
+ * Positive differences between a request and an existing record with the same supplier and
+ * source number. Empty means the record may be the same document (legacy idempotency); an
+ * unknown fact never counts as a difference.
+ */
+export function sameReferenceDifferences(header: Fields, raw: Fields, ownMarkers: string[] = []): string[] {
+  const stored = headerOf(raw), summary = summaryOf(raw), reasons: string[] = [];
+  const storedCurrency = text(summary.foreignCurrency?.currency?.ids).toUpperCase() || "CZK";
+  const ownCurrency = text(header.currency).toUpperCase() || "CZK";
+  if (ownCurrency !== storedCurrency) reasons.push("currency");
+  else {
+    const own = minorOrUndefined(header.currency ? header.currencyPriceSum ?? header.total : header.total);
+    let theirs: number | undefined;
+    try { theirs = summary.foreignCurrency ? minorOrUndefined(summary.foreignCurrency.priceSum) : summary.homeCurrency && Object.keys(summary.homeCurrency).some((k) => k.startsWith("price")) ? minorOrUndefined(sumHomeCurrency(summary.homeCurrency)) : undefined; } catch { theirs = undefined; }
+    if (own !== undefined && theirs !== undefined && own !== theirs) reasons.push("total");
+  }
+  const ownDates = new Set([header.sourceIssueDate, header.sourceTaxDate, header.date, header.dateTax].map(isoDate).filter(Boolean));
+  const storedDates = new Set([stored.date, stored.dateTax, stored.dateKHDPH, stored.dateAccounting].map(isoDate).filter(Boolean));
+  for (const m of text(stored.intNote).matchAll(/(?:vystaveno|DUZP)\s+(\d{4}-\d{2}-\d{2})/g)) storedDates.add(m[1]!);
+  if (ownDates.size && storedDates.size && ![...ownDates].some((d) => storedDates.has(d))) reasons.push("date");
+  const markers = retryMarkersIn(stored.intNote);
+  if (markers.length && !markers.some((m) => ownMarkers.includes(m))) reasons.push("otherSource");
+  return reasons;
 }
 
 /** Complete paged scan; all active agendas share a single XML read per page round. */

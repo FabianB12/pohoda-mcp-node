@@ -8,8 +8,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { ExpenseImporter } from "./expense-import.js";
-import { recordsIn } from "./expense-import.js";
+import type { ExpenseImporter, ReviewApproval } from "./expense-import.js";
+import { recordsIn, scanExpenseAgendas } from "./expense-import.js";
 import type { ReviewAction, ReviewRow, ReviewTool, ReviewWorkbook, ReviewWorkbookRead } from "./review-contract.js";
 import type { ListRecordsBatchRequest, PohodaClient, WriteBatchOperation } from "../pohoda/client.js";
 import type { TransportOptions } from "../pohoda/transport.js";
@@ -92,12 +92,17 @@ function reviewRowIdentity(tool: ReviewTool, data: Fields): string {
   return JSON.stringify([tool, supplier, text(data.sourceDocumentNumber || data.originalDocument), text(data.sourcePdfPath), pages]);
 }
 
-function priorWrittenIdentity(manifest: Fields, rowId: string, original: Fields): string | undefined {
+function priorWrittenIdentity(manifest: Fields, rowId: string, original: Fields): { identity: string; ids: number[] } | undefined {
   for (const entry of [...(manifest.imports ?? [])].reverse()) {
     const written = entry.result?.results?.find((row: Fields) => row.requestId === rowId && Number(row.id) > 0 && (row.created === true || row.state === "already_exists" || row.outcome === "conflict"));
-    if (written) return entry.rowIdentities?.[rowId] ?? reviewRowIdentity(original.tool, original.data);
+    if (written) return { identity: entry.rowIdentities?.[rowId] ?? reviewRowIdentity(original.tool, original.data), ids: [Number(written.id)] };
   }
   return undefined;
+}
+
+/** Agenda scanned to prove that a previously written record of this row was deleted. */
+function scanGroupOf(tool: ReviewTool, data: Fields): { agenda: string; subType: string } {
+  return tool === "create_cash_voucher" ? { agenda: "voucher", subType: "" } : { agenda: "invoice", subType: tool === "create_other_liability" ? "commitment" : text(data.type) || "receivedInvoice" };
 }
 /**
  * Manifest marker: target cells of rows the import rejects show the policy projection.
@@ -318,11 +323,12 @@ export class ExpenseReviewService {
   async inspect(input: { reviewId: string; workbookPath?: string }): Promise<Fields> {
     const manifest = await this.loadManifest(input.reviewId);
     const evaluation = await this.evaluate(manifest, input.workbookPath);
-    const previous = latestSuccess(manifest, evaluation.workbookSha256, evaluation.selected.map((r) => r.rowId));
     const blocked = evaluation.errors.length > 0 || evaluation.unresolved.length > 0 || evaluation.invalid.length > 0 || evaluation.selected.length === 0;
     return {
-      ok: !blocked || Boolean(previous),
-      status: previous ? "imported" : blocked ? "requiresReview" : "readyForReview",
+      // Import history is not proof of current POHODA state: records may have been
+      // deleted since. Report the workbook's current validity; keep history below.
+      ok: !blocked,
+      status: blocked ? "requiresReview" : "readyForReview",
       reviewId: manifest.reviewId, databaseId: manifest.databaseId, vatPeriod: manifest.vatPeriod,
       workbookPath: evaluation.workbookPath, workbookSha256: evaluation.workbookSha256,
       errors: evaluation.errors, unresolved: evaluation.unresolved, invalid: evaluation.invalid,
@@ -353,8 +359,10 @@ export class ExpenseReviewService {
       if (evaluation.invalid.length) throw new ReviewImportError(`Edited rows fail validation: ${evaluation.invalid.map((r) => `${r.rowId}: ${r.error}`).join("; ")}. Nothing was written.`, { invalid: evaluation.invalid });
       if (!evaluation.selected.length) throw new ReviewImportError("No rows are marked import; nothing was written.");
       const rowIds = evaluation.selected.map((r) => r.rowId);
+      // A recorded success is history, not current state: records may have been deleted in
+      // POHODA since. The importer always scans the selected unit again; existing records are
+      // verified (already_exists) and never recreated, absent ones are created.
       const previous = latestSuccess(manifest, evaluation.workbookSha256, rowIds);
-      if (previous) return { ok: true, status: "imported", repeated: true, reviewId, databaseId: manifest.databaseId, workbookSha256: evaluation.workbookSha256, dataPackId: previous.dataPackId, importedRowIds: rowIds, result: previous.result, message: "This approved workbook was already imported; returning the recorded result without writing." };
 
       // Current POHODA state is re-read for audit; the importer does the authoritative duplicate/extId recovery.
       const current = await this.readHistory(evaluation.selected.map((r) => ({ rowId: r.rowId, tool: r.tool, data: r.data })), manifest.vatPeriod, target);
@@ -365,25 +373,33 @@ export class ExpenseReviewService {
       }));
       const dataPackId = `${reviewId}-${evaluation.workbookSha256.slice(0, 12)}`;
       const operations = evaluation.selected.map((row) => ({ requestId: row.rowId, tool: row.tool, header: toolHeader(row.tool, row.data), items: [] }) as WriteBatchOperation);
+      // Narrow, code-derived approval: only rows marked Importovat in this exact approved
+      // workbook, each with the POHODA records its preview listed as possible duplicates.
+      const originals = new Map<string, Fields>((manifest.rows as Fields[]).map((row) => [row.rowId, row]));
+      const approval: ReviewApproval = { reviewId, workbookSha256: evaluation.workbookSha256, rows: Object.fromEntries(evaluation.selected.map((row) => [row.rowId, {
+        previousRecordIds: priorWrittenIdentity(manifest, row.rowId, originals.get(row.rowId)!)?.ids ?? [],
+        reviewedDuplicateIds: ((originals.get(row.rowId)?.duplicateCheck?.matches ?? []) as Fields[]).filter((m) => m.location === "pohoda" && text(m.id)).map((m) => text(m.id))
+      }])) };
       const report: Fields = { at: new Date().toISOString(), workbookPath: evaluation.workbookPath, workbookSha256: evaluation.workbookSha256, dataPackId, rowIds, rowIdentities: Object.fromEntries(evaluation.selected.map(row => [row.rowId, reviewRowIdentity(row.tool, row.data)])), skippedRowIds: evaluation.skipped, omittedRowIds: evaluation.omitted, currentState, historyWarnings: current.warnings };
       let result: Fields;
       try {
-        result = await this.importer.run(operations, dataPackId, target);
+        result = await this.importer.run(operations, dataPackId, target, approval);
       } catch (error) {
         const supplierIssues: Fields[] | undefined = Array.isArray((error as Fields).issues) ? (error as Fields).issues : undefined;
+        const referenceIssues: Fields[] | undefined = Array.isArray((error as Fields).referenceIssues) ? (error as Fields).referenceIssues : undefined;
         const writeAttempted = (error as Fields)?.writeAttempted !== false;
         const state = writeAttempted ? "import_failed" : "rejected_before_write";
-        Object.assign(report, { ok: false, state, writeAttempted, error: (error as Error).message, ...(supplierIssues ? { supplierIssues } : {}) });
+        Object.assign(report, { ok: false, state, writeAttempted, error: (error as Error).message, ...(supplierIssues ? { supplierIssues } : {}), ...(referenceIssues ? { referenceIssues } : {}) });
         manifest.imports.push(report);
         await writeJsonAtomic(join(this.directory, reviewId, "manifest.json"), manifest);
-        return { ok: false, status: "requiresReview", state, writeAttempted, reviewId, databaseId: manifest.databaseId, dataPackId, workbookSha256: evaluation.workbookSha256, error: (error as Error).message, ...(supplierIssues ? { supplierIssues } : {}), currentState, message: writeAttempted
+        return { ok: false, status: "requiresReview", state, writeAttempted, reviewId, databaseId: manifest.databaseId, dataPackId, workbookSha256: evaluation.workbookSha256, error: (error as Error).message, ...(supplierIssues ? { supplierIssues } : {}), ...(referenceIssues ? { referenceIssues } : {}), currentState, message: writeAttempted
           ? "Import se zastavil po možném zápisu do POHODY. Ověřte chybu a aktuální stav dokladů i adresáře. Další import vyžaduje opravu, novou kontrolu sešitu a nový výslovný pokyn."
           : "Import se zastavil před zápisem. Do POHODY se nic nezapsalo. Opravte uvedené řádky, znovu zkontrolujte sešit a po novém výslovném pokynu použijte oficiální import; existující doklady se znovu ověří a nebudou vytvořeny podruhé." };
       }
       Object.assign(report, { ok: result.ok === true, state: result.state, result });
       manifest.imports.push(report);
       await writeJsonAtomic(join(this.directory, reviewId, "manifest.json"), manifest);
-      return { ok: result.ok === true, status: result.ok === true ? "imported" : "requiresReview", reviewId, databaseId: manifest.databaseId, vatPeriod: manifest.vatPeriod, workbookSha256: evaluation.workbookSha256, dataPackId, importedRowIds: rowIds, skippedRowIds: evaluation.skipped, omittedRowIds: evaluation.omitted, currentState, result };
+      return { ok: result.ok === true, status: result.ok === true ? "imported" : "requiresReview", reviewId, databaseId: manifest.databaseId, vatPeriod: manifest.vatPeriod, workbookSha256: evaluation.workbookSha256, dataPackId, importedRowIds: rowIds, skippedRowIds: evaluation.skipped, omittedRowIds: evaluation.omitted, currentState, ...(previous ? { repeated: true, previousImport: { at: previous.at, dataPackId: previous.dataPackId, state: previous.state } } : {}), result };
     });
   }
 
@@ -416,6 +432,7 @@ export class ExpenseReviewService {
     const seen = new Set<string>();
     const selected: Array<{ rowId: string; tool: ReviewTool; data: Fields }> = [];
     const unresolved: string[] = [], skipped: string[] = [], invalid: Fields[] = [], ignored: Fields[] = [], report: Fields[] = [];
+    const identityChanges: Array<{ rowId: string; ids: number[]; group: { agenda: string; subType: string }; entry: Fields }> = [];
     for (const row of Array.isArray(read?.rows) ? read.rows : []) {
       const rowId = text(row?.rowId);
       const original = originals.get(rowId);
@@ -431,14 +448,38 @@ export class ExpenseReviewService {
       if (pdf && pdf !== text(original.data.sourcePdfPath) && !allowedPdfs.has(pdf)) { errors.push(`row ${rowId} sourcePdfPath ${pdf} is not one of the prepared source PDFs`); continue; }
       if (action === "skip") { skipped.push(rowId); report.push({ rowId, action, changedFields: merged.changed }); continue; }
       if (action === "review") unresolved.push(rowId);
-      let check = preflight(original.tool, merged.data);
-      const writtenIdentity = priorWrittenIdentity(manifest, rowId, original);
-      if (writtenIdentity !== undefined && writtenIdentity !== reviewRowIdentity(original.tool, merged.data)) {
-        check = { ok: false, code: "CREATED_ROW_IDENTITY_CHANGED", error: "Tento řádek už má doklad v POHODĚ. Při opakování nelze změnit dodavatele, číslo zdrojového dokladu ani zdrojové stránky; ověřte a opravte existující doklad, nezakládejte jej znovu." };
-      }
-      if (!check.ok && action === "import") invalid.push({ rowId, error: check.error, errorCode: check.code });
+      // Importovat in the approved workbook is the reviewer's decision for an unlinked supplier.
+      const check = preflight(original.tool, merged.data, { reviewedImport: action === "import" });
+      const written = priorWrittenIdentity(manifest, rowId, original);
+      const entry: Fields = { rowId, tool: original.tool, action, valid: check.ok, error: check.error, ...(check.code ? { errorCode: check.code } : {}), changedFields: merged.changed, supplier: supplierLink(merged.data), preview: check.preview };
+      if (written !== undefined && written.identity !== reviewRowIdentity(original.tool, merged.data)) {
+        // Decided below by a fresh complete scan: allowed only once the old record is gone.
+        identityChanges.push({ rowId, ids: written.ids, group: scanGroupOf(original.tool, original.data), entry });
+      } else if (!check.ok && action === "import") invalid.push({ rowId, error: check.error, errorCode: check.code });
       if (action === "import") selected.push({ rowId, tool: original.tool, data: merged.data });
-      report.push({ rowId, tool: original.tool, action, valid: check.ok, error: check.error, ...(check.code ? { errorCode: check.code } : {}), changedFields: merged.changed, supplier: supplierLink(merged.data), preview: check.preview });
+      report.push(entry);
+    }
+    if (identityChanges.length) {
+      // Never trust the manifest forever: a record the user deleted no longer locks the row.
+      // Absence is proven only by a complete read-only scan of the review's own unit.
+      let present: Set<string> | undefined;
+      try {
+        const groups = [...new Map(identityChanges.map((c) => [`${c.group.agenda}|${c.group.subType}`, c.group])).values()];
+        const scanned = await scanExpenseAgendas(this.client, groups, {}, { databaseOverride: manifest.target.databaseOverride, dataPackIco: manifest.target.dataPackIco });
+        present = new Set([...scanned].flatMap(([key, rows]) => rows.map((raw) => `${key.split("|")[0]}|${Number(headerOf(raw).id)}`)));
+      } catch { present = undefined; }
+      for (const change of identityChanges) {
+        const stillThere = !present || change.ids.some((id) => present!.has(`${change.group.agenda}|${id}`));
+        if (stillThere) {
+          const error = present ? "Tento řádek už má doklad v POHODĚ. Při opakování nelze změnit dodavatele, číslo zdrojového dokladu ani zdrojové stránky; ověřte a opravte existující doklad, nezakládejte jej znovu."
+            : "Tento řádek už měl doklad v POHODĚ a nepodařilo se úplně ověřit, zda byl smazán; změnu dodavatele, čísla dokladu ani stránek nelze importovat. Zopakujte kontrolu.";
+          Object.assign(change.entry, { valid: false, error, errorCode: "CREATED_ROW_IDENTITY_CHANGED" });
+          if (change.entry.action === "import") invalid.push({ rowId: change.rowId, error, errorCode: "CREATED_ROW_IDENTITY_CHANGED" });
+        } else {
+          change.entry.previousRecordsDeleted = change.ids;
+          if (!change.entry.valid && change.entry.action === "import") invalid.push({ rowId: change.rowId, error: change.entry.error, errorCode: change.entry.errorCode });
+        }
+      }
     }
     const omitted = [...originals.keys()].filter((id) => !seen.has(id));
     return { workbookPath, workbookSha256, errors, selected, unresolved, skipped, invalid, ignored, omitted, report };
@@ -476,7 +517,8 @@ export class ExpenseReviewService {
         if (resolution.nameDiffers) draft.notes.push(SUPPLIER_TEXT.nameDiffers(resolution.record!.company || resolution.record!.name, text(data.partnerName)));
         return;
       }
-      if (resolution.status === "new") return;
+      // A supplier without identifiers is reported once by preflight (SUPPLIER_IDENTIFIER_REQUIRED).
+      if (resolution.status === "new" || resolution.status === "missingIdentifier") return;
       draft.blocking = true;
       draft.notes.push(resolution.message);
       draft.issues.push({ code: resolution.code, message: resolution.message });
@@ -565,8 +607,11 @@ const SUPPLIER_TEXT = {
   replaced: (by: string, record: string) => `Podle ${by} z dokladu je dodavatel v adresáři POHODY jako ${record}; ve sloupci ID adresy je toto ověřené ID.`,
   willCreate: "Dodavatel z dokladu v adresáři POHODY není; při importu se založí nová adresa.",
   idEdited: (value: string) => `ID adresy v POHODĚ (${value}) se nezadává ručně; dohledá se z IČO, DIČ nebo názvu dodavatele. Buňku vraťte nebo vymažte a dodavatele opravte ve sloupcích Dodavatel, IČO, DIČ.`,
-  identifierRequired: "Dodavatel nemá IČO ani DIČ a není propojen s ověřenou adresou v POHODĚ; doplňte IČO nebo DIČ z dokladu.",
-  staleWithoutIdentifier: "Dodavatel byl změněn a nemá IČO ani DIČ, takže původní ID adresy už neplatí; doplňte IČO nebo DIČ z dokladu, nebo připravte novou kontrolu."
+  identifierRequired: "Dodavatel nemá IČO ani DIČ a není propojen s ověřenou adresou v POHODĚ; doplňte IČO nebo DIČ z dokladu, nebo stavem Importovat potvrďte import bez propojení na adresář.",
+  staleWithoutIdentifier: "Dodavatel byl změněn a nemá IČO ani DIČ, takže původní ID adresy už neplatí; doplňte IČO nebo DIČ z dokladu, nebo stavem Importovat potvrďte import bez propojení na adresář.",
+  unlinkedReviewed: (name: string) => name ? `Dodavatel „${name}“ bez IČO/DIČ: zapíše se jen na doklad, bez adresy v adresáři (potvrzeno stavem Importovat).` : "Doklad bez dodavatele: zapíše se bez partnera (potvrzeno stavem Importovat).",
+  claimRejected: (id: number) => `ID adresy ${id} z podkladů neodpovídá dodavateli z dokladu a dodavatel nemá IČO ani DIČ; doklad nelze importovat bez propojení. Doplňte IČO nebo DIČ z dokladu, nebo připravte novou kontrolu bez chybného ID.`,
+  addressWithoutName: "Dodavatel bez IČO/DIČ má adresu, ale chybí jeho název; doplňte název z dokladu, nebo adresu vymažte."
 } as const;
 
 /** What the import links: the verified ID (or none = resolve/create from IČO/DIČ at import). */
@@ -987,15 +1032,24 @@ function toolHeader(tool: ReviewTool, data: Fields): Fields {
  * sequence; the K-number/symVar it would produce is never shown because the importer
  * reserves the real number of the unit's card series at import time.
  */
-function preflight(tool: ReviewTool, data: Fields): { ok: boolean; error?: string; code?: string; preview?: Fields } {
+function preflight(tool: ReviewTool, data: Fields, options: { reviewedImport?: boolean } = {}): { ok: boolean; error?: string; code?: string; preview?: Fields } {
   const reject = (code: string, message: string): never => { throw new ReviewRowError(code, message); };
+  // A row without address-book ID, IČO and DIČ: the preview flags it; only the reviewed
+  // action Importovat in an approved workbook lets it import unlinked (see ReviewApproval).
+  const unlinked = empty(data.partnerId) && empty(data.partnerIco) && empty(data.partnerDic);
+  const noSupplierFacts = unlinked && ["partnerName", "partnerStreet", "partnerCity", "partnerZip", "partnerCountry"].every((field) => empty(data[field]));
   try {
     if (data._registryReviewError) reject("VAT_TREATMENT_REVIEW", data._registryReviewError);
     if (data._paymentReviewError) reject("PAYMENT_METHOD_REVIEW", data._paymentReviewError);
     if (data._targetReviewError) reject("TARGET_EDIT_REJECTED", data._targetReviewError);
     if (data._partnerIdReviewError) reject("SUPPLIER_ID_EDIT", data._partnerIdReviewError);
-    if (data._supplierChanged && !data.partnerName) reject("SUPPLIER_CHANGED", REVIEW_TEXT.supplierChanged);
-    if (empty(data.partnerId) && empty(data.partnerIco) && empty(data.partnerDic)) reject("SUPPLIER_IDENTIFIER_REQUIRED", data._stalePartnerId ? SUPPLIER_TEXT.staleWithoutIdentifier : SUPPLIER_TEXT.identifierRequired);
+    if (data._supplierChanged && !data.partnerName && !(options.reviewedImport && noSupplierFacts)) reject("SUPPLIER_CHANGED", REVIEW_TEXT.supplierChanged);
+    // A caller/model ID that preparation rejected (wrong, missing or unverifiable) is never
+    // turned into an unlinked import: the reviewer must supply IČO/DIČ or prepare anew.
+    if (unlinked && Number(data._claimedPartnerId) > 0 && empty(data._stalePartnerId)) reject("SUPPLIER_CLAIM_REJECTED", SUPPLIER_TEXT.claimRejected(Number(data._claimedPartnerId)));
+    if (unlinked && !options.reviewedImport) reject("SUPPLIER_IDENTIFIER_REQUIRED", data._stalePartnerId ? SUPPLIER_TEXT.staleWithoutIdentifier : SUPPLIER_TEXT.identifierRequired);
+    // Inline address facts are written only with a name; never silently dropped.
+    if (unlinked && !noSupplierFacts && empty(data.partnerName)) reject("SUPPLIER_NAME_REQUIRED", SUPPLIER_TEXT.addressWithoutName);
     if (data.partnerIco && (!data.partnerCountry || data.partnerCountry === "CZ") && !normalizeIco(data.partnerIco).ok) reject("PARTNER_ICO_INVALID", REVIEW_TEXT.invalidIco);
     const header = toolHeader(tool, data);
     if (tool === "create_invoice" && !["receivedInvoice", "commitment"].includes(text(header.type))) reject("INVOICE_TYPE_INVALID", REVIEW_TEXT.invoiceType);
@@ -1025,7 +1079,9 @@ function preflight(tool: ReviewTool, data: Fields): { ok: boolean; error?: strin
       symVarRule: cardNumbered ? undefined : policy.symVarRule
     };
     const warnings = (policy.notices ?? []).map(czechPolicyNotice).filter(Boolean);
-    return { ok: true, preview: { sourceFacts, planned: Object.fromEntries(Object.entries(planned).filter(([, v]) => v !== undefined && v !== "")), warnings, warningCodes: (policy.notices ?? []).map((n: Fields) => n.code) } };
+    const warningCodes = (policy.notices ?? []).map((n: Fields) => n.code);
+    if (unlinked) { warnings.push(SUPPLIER_TEXT.unlinkedReviewed(text(data.partnerName))); warningCodes.push(noSupplierFacts ? "SUPPLIER_OMITTED_REVIEWED" : "SUPPLIER_INLINE_REVIEWED"); }
+    return { ok: true, preview: { sourceFacts, planned: Object.fromEntries(Object.entries(planned).filter(([, v]) => v !== undefined && v !== "")), warnings, warningCodes } };
   } catch (error) {
     const issue = reviewIssueOf(error);
     return { ok: false, error: issue.message, code: issue.code };

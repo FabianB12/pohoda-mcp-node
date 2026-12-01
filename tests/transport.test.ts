@@ -1,13 +1,16 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createWriteStream, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CliXmlTransport, classifyResponseOutcome, defaultProcessRunner, waitForStreamFinished } from "../src/pohoda/transport.js";
+import { CliXmlTransport, PohodaLockCompromisedError, classifyResponseOutcome, defaultProcessRunner, waitForStreamFinished } from "../src/pohoda/transport.js";
 
 const retainedDirs: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(retainedDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -347,6 +350,161 @@ describe("CliXmlTransport job retention by response outcome", () => {
     const error = await make(false).exchange("<x />", "Db").catch((e: Error) => e);
     expect(String(error)).toMatch(/Job directory removed \(keepFailedJobs=false\)/);
     expect(String(error)).not.toContain("secret-pw");
+  });
+});
+
+describe("CliXmlTransport lock loss and release", () => {
+  const OK = '<rsp:responsePack state="ok" xmlns:rsp="http://www.stormware.cz/schema/version_2/response.xsd" />';
+  const dbLockDir = (workDir: string, database: string) =>
+    join(workDir, "locks", `${createHash("sha256").update(database).digest("hex")}.lock.lock`);
+  const isDbLock = (path: string) => /[\\/]locks[\\/]/.test(path);
+
+  async function tempWorkDir(): Promise<string> {
+    const workDir = await mkdtemp(join(tmpdir(), "pohoda-lock-"));
+    retainedDirs.push(workDir);
+    return workDir;
+  }
+
+  /** Wraps the real proper-lockfile so a test can fire onCompromised or fail release on the database lock. */
+  function spyOnDbLock(hooks: { afterAcquire?: (compromise: (error: Error) => void) => void; beforeRelease?: (compromise: (error: Error) => void) => void; releaseError?: Error }) {
+    const real = lockfile.lock.bind(lockfile);
+    return vi.spyOn(lockfile, "lock").mockImplementation(async (path, options) => {
+      const release = await real(path, options);
+      if (!isDbLock(path)) {
+        return release;
+      }
+      const compromise = (error: Error) => options?.onCompromised?.(Object.assign(error, { code: "ECOMPROMISED" }));
+      hooks.afterAcquire?.(compromise);
+      return async () => {
+        hooks.beforeRelease?.(compromise);
+        await release();
+        if (hooks.releaseError) {
+          throw hooks.releaseError;
+        }
+      };
+    });
+  }
+
+  it("keeps same-process callers serialized when a blocked event loop leaves the held lock stale", async () => {
+    const workDir = await tempWorkDir();
+    const events: string[] = [];
+    let first = true;
+    const transport = new CliXmlTransport({
+      exePath: process.execPath, username: "Admin", password: "", workDir, lockStaleSeconds: 2,
+      processRunner: async ({ responseXml }) => {
+        events.push("start");
+        if (first) {
+          first = false;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          // Block the event loop past the stale threshold while a same-database caller waits.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_300);
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        events.push("end");
+        await writeFile(responseXml, OK);
+        return 0;
+      }
+    });
+
+    const holder = transport.exchange("<a />", "Same");
+    await waitFor(() => events.includes("start"));
+    const waiter = transport.exchange("<b />", "Same");
+    const results = await Promise.all([holder, waiter]);
+
+    expect(results.map((r) => r.responseOutcome)).toEqual(["ok", "ok"]);
+    expect(events).toEqual(["start", "end", "start", "end"]);
+  }, 10_000);
+
+  it("reports a lock taken over while Pohoda.exe runs as an uncertain write with retained evidence, without crashing", async () => {
+    const workDir = await tempWorkDir();
+    const lockDir = dbLockDir(workDir, "Db");
+    const transport = new CliXmlTransport({
+      exePath: process.execPath, username: "Admin", password: "secret-pw", workDir, lockStaleSeconds: 2, keepSuccessfulJobs: false,
+      processRunner: async ({ responseXml }) => {
+        // Simulate another process removing our lock as stale and acquiring it.
+        await rm(lockDir, { recursive: true, force: true });
+        await mkdir(lockDir);
+        // proper-lockfile notices on its next refresh (1 s with stale=2 s).
+        await new Promise((resolve) => setTimeout(resolve, 1_300));
+        await writeFile(responseXml, OK);
+        return 0;
+      }
+    });
+
+    const error = await transport.exchange("<dat:dataPack id=\"P\" />", "Db").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PohodaLockCompromisedError);
+    const lost = error as PohodaLockCompromisedError;
+    expect(lost.processStarted).toBe(true);
+    expect(lost.message).toMatch(/lock was lost while Pohoda\.exe was running; the write outcome is uncertain/);
+    expect(lost.message).toContain("responseOutcome=ok");
+    expect(lost.message).not.toMatch(/no POHODA write|already released/);
+    expect(lost.message).not.toContain("secret-pw");
+    expect(lost.result).toMatchObject({ xml: OK, responseOutcome: "ok", jobRetained: true });
+    expect(lost.message).toContain(`jobId=${lost.result!.jobId}`);
+    expect(await readFile(join(lost.result!.jobDir, "response.xml"), "utf8")).toBe(OK);
+    const metadata = JSON.parse(await readFile(join(lost.result!.jobDir, "metadata.json"), "utf8"));
+    expect(metadata.lockCompromised).toBeTruthy();
+    // The other holder's lock is left alone (release reports ERELEASED, which is not surfaced).
+    expect(existsSync(lockDir)).toBe(true);
+  }, 10_000);
+
+  it("refuses to start Pohoda.exe when the lock is already lost and reports that no write was attempted", async () => {
+    const workDir = await tempWorkDir();
+    const runner = vi.fn(async ({ responseXml }: { responseXml: string }) => { await writeFile(responseXml, OK); return 0; });
+    const transport = new CliXmlTransport({ exePath: process.execPath, username: "Admin", password: "", workDir, processRunner: runner });
+    spyOnDbLock({ afterAcquire: (compromise) => compromise(new Error("Unable to update lock within the stale threshold")) });
+
+    const error = await transport.exchange("<x />", "Db").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PohodaLockCompromisedError);
+    expect((error as PohodaLockCompromisedError).processStarted).toBe(false);
+    expect(String(error)).toMatch(/before Pohoda\.exe started; no POHODA write was attempted/);
+    expect(runner).not.toHaveBeenCalled();
+
+    vi.restoreAllMocks();
+    await expect(transport.exchange("<x />", "Db")).resolves.toMatchObject({ responseOutcome: "ok" });
+  });
+
+  it("reports a loss detected after the response as uncertain and keeps the job evidence", async () => {
+    const workDir = await tempWorkDir();
+    const transport = new CliXmlTransport({
+      exePath: process.execPath, username: "Admin", password: "", workDir, keepSuccessfulJobs: false,
+      processRunner: async ({ responseXml }) => { await writeFile(responseXml, OK); return 0; }
+    });
+    spyOnDbLock({ beforeRelease: (compromise) => compromise(new Error("late")) });
+
+    const error = await transport.exchange("<x />", "Db").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PohodaLockCompromisedError);
+    expect((error as PohodaLockCompromisedError).processStarted).toBe(true);
+    expect(String(error)).toMatch(/write outcome is uncertain/);
+    expect((error as PohodaLockCompromisedError).result).toMatchObject({ xml: OK, responseOutcome: "ok" });
+  });
+
+  it("does not let a release failure mask a completed POHODA response", async () => {
+    const workDir = await tempWorkDir();
+    const transport = new CliXmlTransport({
+      exePath: process.execPath, username: "Admin", password: "", workDir,
+      processRunner: async ({ responseXml }) => { await writeFile(responseXml, OK); return 0; }
+    });
+    spyOnDbLock({ releaseError: Object.assign(new Error("Lock is already released"), { code: "ERELEASED" }) });
+
+    const result = await transport.exchange("<x />", "Db");
+
+    expect(result).toMatchObject({ xml: OK, responseOutcome: "ok", lockReleaseError: "Lock is already released" });
+    vi.restoreAllMocks();
+    await expect(transport.exchange("<x />", "Db")).resolves.toMatchObject({ responseOutcome: "ok" });
+  });
+
+  it("propagates unexpected lock acquisition errors instead of running the job", async () => {
+    const workDir = await tempWorkDir();
+    const runner = vi.fn(async () => 0);
+    const transport = new CliXmlTransport({ exePath: process.execPath, username: "Admin", password: "", workDir, processRunner: runner });
+    vi.spyOn(lockfile, "lock").mockRejectedValue(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }));
+
+    await expect(transport.exchange("<x />", "Db")).rejects.toThrow(/EACCES/);
+    expect(runner).not.toHaveBeenCalled();
   });
 });
 

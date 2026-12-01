@@ -173,12 +173,22 @@ describe("Expense import orchestration", () => {
     expect(cash.dateAccounting).toBeUndefined();
   });
 
-  it("does not duplicate an existing source document when its extracted amount changes", async () => {
+  it("does not duplicate or overwrite an existing source document when its extracted amount changes", async () => {
     const client = new FakeClient(); const importer = new ExpenseImporter(client as any, null);
     await importer.run([{ tool: "create_invoice", header: base(), items: [] }], "original", {});
-    const output = await importer.run([{ tool: "create_invoice", header: base({ priceHigh: "2000", priceHighVAT: "420", priceHighSum: "2420", total: "2420" }), items: [] }], "corrected", {});
-    expect(output.ok).toBe(false);
-    expect(output.results[0]).toMatchObject({ state: "already_exists", created: false, id: 1, verified: false });
+    // Same supplier + number, different total: without a reviewed approval of that record it
+    // is neither claimed as the same document nor created; nothing is written.
+    const error: any = await importer.run([{ tool: "create_invoice", header: base({ priceHigh: "2000", priceHighVAT: "420", priceHighSum: "2420", total: "2420" }), items: [] }], "corrected", {}).catch((e) => e);
+    expect(error).toMatchObject({ code: "SAME_REFERENCE_UNREVIEWED", writeAttempted: false, referenceIssues: [expect.objectContaining({ existingId: "1", reasons: expect.arrayContaining(["total"]) })] });
+    expect(client.writes).toHaveLength(1);
+    expect(client.documents).toHaveLength(1);
+  });
+
+  it("keeps legacy manual idempotency when the facts agree", async () => {
+    const client = new FakeClient(); const importer = new ExpenseImporter(client as any, null);
+    await importer.run([{ tool: "create_invoice", header: base(), items: [] }], "original", {});
+    const output = await importer.run([{ tool: "create_invoice", header: base({ text: "Changed text" }), items: [] }], "again", {});
+    expect(output.results[0]).toMatchObject({ state: "already_exists", created: false, id: 1 });
     expect(client.documents).toHaveLength(1);
   });
 
@@ -530,6 +540,7 @@ describe("Expense import orchestration", () => {
     it("finds a manually entered document by supplier and source number without a marker", async () => {
       const client = new FakeClient();
       client.seed({ originalDocument: "SOURCE-1", partnerIdentity: { id: 7, address: { company: "Supplier", ico: "25596641" } }, intNote: "entered by hand" });
+      client.documents[0].invoiceSummary = { homeCurrency: { priceHigh: "1000.00", priceHighVAT: "210.00", priceHighSum: "1210.00" } };
       const output = await new ExpenseImporter(client as any, null).run([{ tool: "create_invoice", header: base(), items: [] }], "manual", {});
       expect(output.results[0]).toMatchObject({ state: "already_exists", matchedBy: "sourceDocument", id: 1, ok: false });
       expect(client.documents).toHaveLength(1);

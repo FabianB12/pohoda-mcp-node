@@ -167,7 +167,12 @@ class JsonCodec implements ReviewWorkbookCodec {
 }
 class ReadOnlyClient {
   writes = 0;
-  async listRecordsBatch(requests: any[]) { return result(requests.map((r) => item({ [r.agenda === "voucher" ? "voucher" : "invoice"]: [] }))); }
+  invoices: any[] = [];
+  scans: any[] = [];
+  async listRecordsBatch(requests: any[], _filter: string, target: any) {
+    this.scans.push({ requests, target });
+    return result(requests.map((r) => item(r.agenda === "voucher" ? { voucher: [] } : r.agenda === "invoice" ? { invoice: this.invoices.filter((d) => !r.options?.idFrom || d.invoiceHeader.id >= r.options.idFrom) } : { [r.agenda]: [] })));
+  }
   async writeBatch() { this.writes++; throw new Error("the review service never writes directly"); }
 }
 class ScriptedImporter {
@@ -182,7 +187,7 @@ class ScriptedImporter {
 }
 const prewriteError = () => Object.assign(new Error("Two address-book IDs match the same supplier; review duplicates."), { writeAttempted: false });
 
-let dir: string, pdfA: string, pdfB: string, importer: ScriptedImporter, service: ExpenseReviewService;
+let dir: string, pdfA: string, pdfB: string, importer: ScriptedImporter, service: ExpenseReviewService, readClient: ReadOnlyClient;
 const doc = (rowId: string, extra: any = {}) => ({ requestId: rowId, tool: "create_invoice" as const, data: { type: "receivedInvoice", taxMode: "taxable", classificationVAT: "PD", sourcePdfPath: pdfA, sourcePages: [1], sourceIssueDate: "2026-10-20", sourceTaxDate: "2026-10-20", sourceDocumentNumber: `FV-${rowId}`, partnerIco: "25596641", partnerName: "Supplier s.r.o.", text: "Materiál", priceHigh: "1000.00", priceHighVAT: "210.00", total: "1210.00", ...extra } });
 const edit = async (path: string, mutate: (wb: any) => void) => { const wb = JSON.parse(await readFile(path, "utf8")); mutate(wb); await writeFile(path, JSON.stringify(wb)); };
 const manifestOf = async (reviewId: string) => JSON.parse(await readFile(join(dir, "reviews", reviewId, "manifest.json"), "utf8"));
@@ -192,7 +197,8 @@ beforeEach(async () => {
   pdfA = join(dir, "a.pdf"); pdfB = join(dir, "b.pdf");
   await writeFile(pdfA, "%PDF-1.4 a"); await writeFile(pdfB, "%PDF-1.4 b");
   importer = new ScriptedImporter();
-  service = new ExpenseReviewService({ client: new ReadOnlyClient() as any, importer, directory: join(dir, "reviews"), codec: new JsonCodec() });
+  readClient = new ReadOnlyClient();
+  service = new ExpenseReviewService({ client: readClient as any, importer, directory: join(dir, "reviews"), codec: new JsonCodec() });
 });
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
@@ -250,11 +256,31 @@ describe("ExpenseReviewService: corrected retry", () => {
       { requestId: "B", created: false, outcome: "rejected", ok: false }
     ] }));
     await service.importReviewed({ reviewId: out.reviewId, approved: true, target: TARGET, databaseId: DB });
+    readClient.invoices = [{ invoiceHeader: { id: 1, invoiceType: "receivedInvoice", originalDocument: "FV-A" } }];
     await edit(out.workbookPath, wb => { wb.rows[0].data.sourceDocumentNumber = "DIFFERENT-DOCUMENT"; });
     const inspected = await service.inspect({ reviewId: out.reviewId });
     expect(inspected.invalid).toEqual(expect.arrayContaining([expect.objectContaining({ rowId: "A", errorCode: "CREATED_ROW_IDENTITY_CHANGED" })]));
     await expect(service.importReviewed({ reviewId: out.reviewId, expectedWorkbookSha256: inspected.workbookSha256, approved: true, target: TARGET, databaseId: DB })).rejects.toThrow(/nelze změnit/);
     expect(importer.runs).toHaveLength(1);
+
+    // After the user deletes record 1, a fresh complete scan of the review's own unit proves
+    // its absence; the corrected row is no longer locked by the old manifest entry.
+    readClient.invoices = [];
+    readClient.scans = [];
+    const afterDeletion = await service.inspect({ reviewId: out.reviewId });
+    expect(afterDeletion.invalid).toEqual([]);
+    expect(afterDeletion.rows.find((r: any) => r.rowId === "A")).toMatchObject({ valid: true, previousRecordsDeleted: [1] });
+    expect(readClient.scans.some((s) => s.requests.some((r: any) => r.agenda === "invoice" && r.subType === "receivedInvoice") && s.target.databaseOverride === TARGET.databaseOverride && s.target.dataPackIco === TARGET.dataPackIco)).toBe(true);
+  });
+
+  it("keeps the created-row lock when absence cannot be proven", async () => {
+    const out = await prepare();
+    importer.script.push(() => ({ ok: true, state: "ok", results: [{ requestId: "A", created: true, id: 1, ok: true }, { requestId: "B", created: true, id: 2, ok: true }] }));
+    await service.importReviewed({ reviewId: out.reviewId, approved: true, target: TARGET, databaseId: DB });
+    await edit(out.workbookPath, wb => { wb.rows[0].data.sourceDocumentNumber = "DIFFERENT-DOCUMENT"; });
+    readClient.listRecordsBatch = async () => { throw new Error("POHODA locked"); };
+    const inspected = await service.inspect({ reviewId: out.reviewId });
+    expect(inspected.invalid).toEqual([expect.objectContaining({ rowId: "A", errorCode: "CREATED_ROW_IDENTITY_CHANGED" })]);
   });
 
   // PROPOSED: the service records and reports that nothing was written, separately from post-write failures.

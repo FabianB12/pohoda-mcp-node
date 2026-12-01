@@ -24,8 +24,11 @@ Run the MCP server with:
 node dist/index.js
 ```
 
-On Windows you can also use `run-server.cmd`, which loads `.env` and builds only when `dist/index.js` is missing. Run `npm run build` after updating source files; restarting the app alone does not rebuild them. The launcher
-then starts `dist/index.js`.
+On Windows you can also use `run-server.cmd`, which loads `.env` and rebuilds when
+the source or package inputs are newer than its last successful build. Build output
+goes to stderr; a failed build stops startup instead of serving stale JavaScript.
+The launcher then starts `dist/index.js`. Direct `node dist/index.js` startup still
+requires running `npm run build` after source updates.
 
 ## Configuration
 
@@ -39,6 +42,7 @@ then starts `dist/index.js`.
 | `POHODA_XML_WORK_DIR` | Job, lock, and diagnostics directory | `XML/var/xml` |
 | `POHODA_XML_TIMEOUT` | Per-job process timeout in seconds | `120` |
 | `POHODA_XML_QUEUE_TIMEOUT` | Max seconds to wait for the same-database queue lock | `300` |
+| `POHODA_XML_LOCK_STALE` | Seconds without a lock refresh before another process may take over (minimum 2); lock loss is reported for reconciliation | `60` |
 | `POHODA_XML_MAX_PARALLEL_PROCESSES` | Global cap for simultaneous POHODA `/XML` processes across databases | `4` |
 | `POHODA_XML_CHECK_DUPLICITY` | Write `check_duplicity=1` to INI | `1` |
 | `POHODA_XML_KEEP_FAILED_JOBS` | Keep failed job folders for debugging | `1` |

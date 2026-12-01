@@ -280,13 +280,14 @@ describe("ExpenseReviewService inspect/import", () => {
     expect(codec.written[0]!.rows[0]!.reviewNotes).toContain("Pole extraHeader není součástí kontroly a bylo ignorováno.");
   });
 
-  it("returns the recorded result for an identical successful rerun and retries failed imports", async () => {
+  it("re-checks POHODA on an identical successful rerun instead of returning the cached result, and retries failed imports", async () => {
     const out = await prepareTwo();
     const first = await service.importReviewed({ reviewId: out.reviewId, approved: true, target: TARGET, databaseId: DB });
     const second = await service.importReviewed({ reviewId: out.reviewId, approved: true, target: TARGET, databaseId: DB });
-    expect(importer.runs).toHaveLength(1);
-    expect(second).toMatchObject({ ok: true, status: "imported", repeated: true, dataPackId: first.dataPackId, result: first.result });
-    expect((await service.inspect({ reviewId: out.reviewId })).status).toBe("imported");
+    expect(importer.runs).toHaveLength(2);
+    expect(importer.runs[1]!.ops).toEqual(importer.runs[0]!.ops);
+    expect(second).toMatchObject({ ok: true, status: "imported", repeated: true, dataPackId: first.dataPackId, previousImport: { dataPackId: first.dataPackId } });
+    expect((await service.inspect({ reviewId: out.reviewId })).status).toBe("readyForReview");
 
     const failing = await service.prepare({ databaseId: DB, vatPeriod: "2026-11", target: TARGET, documents: [doc({ requestId: "C", sourceDocumentNumber: "FV-9" })] });
     importer.next = { ok: false, state: "needs_review", results: [{ requestId: "C", ok: false, created: false, doNotRetry: false }] };
@@ -295,7 +296,7 @@ describe("ExpenseReviewService inspect/import", () => {
     expect(await service.importReviewed({ reviewId: failing.reviewId, approved: true, target: TARGET, databaseId: DB })).toMatchObject({ ok: false, error: "transport down" });
     importer.next = { ok: true, state: "ok", results: [{ requestId: "C", ok: true, state: "already_exists" }] };
     expect(await service.importReviewed({ reviewId: failing.reviewId, approved: true, target: TARGET, databaseId: DB })).toMatchObject({ ok: true, status: "imported" });
-    const runs = importer.runs.slice(1);
+    const runs = importer.runs.slice(2);
     expect(runs).toHaveLength(3);
     expect(new Set(runs.map((r) => r.dataPackId)).size).toBe(1);
     const manifest = JSON.parse(await readFile(join(dir, "reviews", failing.reviewId, "manifest.json"), "utf8"));

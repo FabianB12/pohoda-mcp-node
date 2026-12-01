@@ -63,8 +63,10 @@ describe("Real XLSX reviewed-import integration", () => {
     expect(header.sourceDueDate).toBe("2026-11-25");
     expect(resolveExpensePolicy(header, [], "invoice").dateDue).toBe("2026-11-25");
     expect(JSON.stringify(runs)).not.toContain("PRIVATE REVIEW NOTE");
+    // A repeated approval re-runs the importer, whose fresh scan finds existing records.
     expect((await submit()).repeated).toBe(true);
-    expect(runs).toHaveLength(1);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.ops).toEqual(runs[0]!.ops);
   });
 
   it("shows and writes Datum splatnosti: source value, issue-date default, reviewer edit; never blank", async () => {

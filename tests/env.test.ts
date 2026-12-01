@@ -18,6 +18,13 @@ describe("createConfigFromEnv", () => {
     expect(config.transport.maxParallelProcesses).toBe(8);
   });
 
+  it("defaults lock staleness to 60 seconds and enforces the 2 second minimum", () => {
+    expect(createConfigFromEnv({}, "/srv").transport.lockStaleSeconds).toBe(60);
+    expect(createConfigFromEnv({ POHODA_XML_LOCK_STALE: "180" }, "/srv").transport.lockStaleSeconds).toBe(180);
+    expect(createConfigFromEnv({ POHODA_XML_LOCK_STALE: "1" }, "/srv").transport.lockStaleSeconds).toBe(2);
+    expect(createConfigFromEnv({ POHODA_XML_LOCK_STALE: "junk" }, "/srv").transport.lockStaleSeconds).toBe(60);
+  });
+
   it("supports POHODA_DATABASE overriding POHODA_DEFAULT_DATABASE", () => {
     const config = createConfigFromEnv({
       POHODA_DATABASE: "Current",

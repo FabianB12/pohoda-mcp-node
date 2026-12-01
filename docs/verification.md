@@ -307,3 +307,36 @@ explicit selection, interleaved small/large purchases, partial retries and the
 numberRequested-only XML contract. The real Revital Agro ID 194 export and the
 Windows operator's local uncommitted patch were not available for replay. No
 Windows process was restarted and no client records were written for this change.
+
+### Reviewed supplier exceptions and recovery
+
+The reviewed-workbook path derives row approval from the selected rows of the
+hash-checked workbook. It permits an empty supplier or an unlinked inline supplier
+without creating an address-book contact. A same-supplier, same-number record with
+different known facts can be imported separately when it appeared in the reviewed
+duplicate check. Newly discovered matches require a refreshed review. Same-source
+PDF/page markers still prevent a second creation.
+
+Regression coverage includes mixed batches in workbook order, omitted and inline
+suppliers, distinct same-number manual documents, strong PDF identity, wrong
+supplier IDs, and fresh scans after earlier records were deleted. A recorded
+successful import is no longer returned as proof that its records still exist.
+These are offline tests using the real workbook/XML paths and a fake POHODA;
+the reported client workbook was not supplied and no client data was written.
+
+### Lock loss and Windows launcher
+
+The XML transport records a compromised lock instead of throwing from a timer and
+terminating the MCP process. Same-process waiters cannot take over a lock held by
+another request in that process. The default stale threshold is 60 seconds,
+configurable with `POHODA_XML_LOCK_STALE`. Loss after the process starts is reported
+as an uncertain outcome with available response evidence; it never triggers an
+automatic retry. Tests exercise delayed event-loop refresh, external takeover,
+loss before process start and release errors.
+
+`run-server.ps1` rebuilds stale sources, directs compiler output to stderr and
+refuses startup after a failed build. Its execution tests require PowerShell and
+are skipped on this Mac, where neither Windows PowerShell nor pwsh is installed.
+The exact cause of the client's `Transport closed` remains unproven without the
+host stderr log and retained job files. The lock-loss crash is a reproduced code
+defect, not a confirmed diagnosis of that incident.

@@ -40,7 +40,8 @@ export function createConfigFromEnv(env: NodeJS.ProcessEnv = process.env, baseDi
       keepSuccessfulJobs: getBool("POHODA_XML_KEEP_SUCCESSFUL_JOBS", false),
       keepFailedJobs: getBool("POHODA_XML_KEEP_FAILED_JOBS", true),
       maxParallelProcesses: Math.max(1, getInt("POHODA_XML_MAX_PARALLEL_PROCESSES", 4)),
-      queueTimeoutSeconds: Math.max(0.001, Number(env.POHODA_XML_QUEUE_TIMEOUT ?? 300))
+      queueTimeoutSeconds: Math.max(0.001, Number(env.POHODA_XML_QUEUE_TIMEOUT ?? 300)),
+      lockStaleSeconds: Math.max(2, getInt("POHODA_XML_LOCK_STALE", 60) || 60)
     },
     ico: get("POHODA_ICO"),
     database: get("POHODA_DATABASE", get("POHODA_DEFAULT_DATABASE")),

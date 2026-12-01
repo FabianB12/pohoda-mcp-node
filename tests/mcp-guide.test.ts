@@ -51,6 +51,8 @@ describe("Canonical MCP operator guide", () => {
       expect(guide.defaultExpenseWorkflow.import).toContain("expectedWorkbookSha256");
       expect(guide.sourceExtraction.uncertainty).toContain("Never invent");
       expect(guide.expensePolicy.verification).toContain("MCP-ID:");
+      expect(guide.clientContext.recovery).toContain("original workbook's exact databaseId");
+      expect(guide.xmlTransport.disconnected).toContain("proves neither creation nor rejection");
       expect(client.getInstructions()).toContain("even if every document is already in POHODA");
       expect(guide.defaultExpenseWorkflow.completion).toContain("chat summary");
       expect(guide.defaultExpenseWorkflow.completion).toContain("Include every extracted source document");
@@ -71,6 +73,9 @@ describe("Canonical MCP operator guide", () => {
       expect(client.getInstructions()).toContain("execute=false first");
       expect(client.getInstructions()).toContain("Never bypass a rejected or unapproved write");
       expect(guide.defaultExpenseWorkflow.retry).toContain("not a permanent import ban");
+      expect(guide.defaultExpenseWorkflow.approvedRows).toContain("including an empty supplier");
+      expect(guide.defaultExpenseWorkflow.approvedRows).toContain("different dates or amounts");
+      expect(guide.defaultExpenseWorkflow.approvedRows).toContain("must never be recreated");
       expect(guide.defaultExpenseWorkflow.retry).toContain("fresh explicit import instruction");
       expect(guide.defaultExpenseWorkflow.retry).toContain("uncertain write must be reconciled");
       expect(guide.bankStatements.workflow).toContain("extract_pdf_text");
