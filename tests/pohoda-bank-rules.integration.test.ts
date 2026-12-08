@@ -168,7 +168,7 @@ live('POHODA bank statement rules (independent live checks)', () => {
     // New MCPTEST invoices only. R1/R2 share VS (oldest has another amount); R3/R4 share an amount;
     // R5 is later partially paid; R6 is an issued invoice for an incoming payment.
     const specs: [string, string, string, string, string][] = [
-      ['R1', 'receivedInvoice', vs('1'), '2026-11-01', amt(500)], ['R2', 'receivedInvoice', vs('1'), '2026-11-05', amt(300)],
+      ['R1', 'receivedInvoice', vs('1'), '2026-11-01', amt(500)], ['R2', 'receivedInvoice', vs('1'), '2026-11-05', amt(600)],
       ['R3', 'receivedInvoice', vs('3'), '2026-11-02', amt(211)], ['R4', 'receivedInvoice', vs('4'), '2026-11-03', amt(211)],
       ['R5', 'receivedInvoice', vs('5'), '2026-11-04', amt(1000)], ['R6', 'issuedInvoice', vs('6'), '2026-11-06', amt(777)],
       ['R7', 'receivedInvoice', vs('7'), '2026-11-07', amt(123)], ['R8', 'receivedInvoice', vs('8'), '2026-11-08', amt(444)],
@@ -195,7 +195,7 @@ live('POHODA bank statement rules (independent live checks)', () => {
     const m = (o: number) => movementBase + o; // gaps in numbering are intentional
     const cp = '2000145399/0800';
     const rows: Row[] = [
-      { movement: m(0), date: '2026-12-02', amount: amt(300), direction: 'expense', vs: vs('1'), counterparty: cp, text: 'oldest VS wrong amount' },
+      { movement: m(0), date: '2026-12-02', amount: amt(600), direction: 'expense', vs: vs('1'), counterparty: cp, text: 'oldest VS overpayment; no jump to newer invoice' },
       { movement: m(1), date: '2026-12-03', amount: amt(211), direction: 'expense', counterparty: cp, text: 'same amount ambiguous' },
       { movement: m(3), date: '2026-12-04', amount: amt(600), direction: 'expense', vs: vs('5'), counterparty: cp, text: 'remaining after partial' },
       { movement: m(4), date: '2026-12-05', amount: amt(777), direction: 'receipt', vs: vs('6'), counterparty: '19-2000145399/0800', text: 'incoming receipt' },

@@ -57,8 +57,12 @@ class Client {
       // Live POHODA: an omitted numberMovement stays blank; text and partnerIdentity (ID + inline) are stored as sent.
       const p=h.partnerIdentity,partner=p?{...(p.id?{id:String(p.id)}:{}),...(p.address?{address:{...p.address,...(p.address.country?{country:{ids:p.address.country}}:{})}}:{})}:undefined;
       this.banks.push({bankHeader:{id,bankType:h.type,account:{id:2,ids:'B2'},statementNumber:{statementNumber:statementMonthNumber(h.statementPeriod),...(h.numberMovement?{numberMovement:h.numberMovement}:{})},dateStatement:h.dateStatement,datePayment:h.datePayment,symVar:h.symVar,text:h.text??'Import BV z XML',...(partner?{partnerIdentity:partner}:{}),intNote:h.intNote},bankDetail:{bankItem:{text:this.itemText(l.agenda,head(raw).number.numberRequested)}},bankSummary:currency==='CZK'?{homeCurrency:{priceNone:l.amount}}:{foreignCurrency:{currency:{ids:currency},priceSum:l.amount}}});
-      raw.invoiceHeader.liquidation={date:h.datePayment};
-      raw.liquidations={liquidation:{date:h.datePayment,sourceAgenda:'bank',sourceDocument:{id},amount:l.amount,foreignCurrencySource:l.amount}};
+      // Live POHODA (PU): a partial payment leaves {date, amountHome: remaining}; a full one only {date}. Links accumulate.
+      const field=currency==='CZK'?'amountHome':'amountForeign',liq=raw.invoiceHeader.liquidation??{};
+      const left=(liq[field]===undefined?0:toMinorUnits(liq[field]))-toMinorUnits(l.amount);
+      raw.invoiceHeader.liquidation=left>0?{date:h.datePayment,[field]:(left/100).toFixed(2)}:{date:h.datePayment};
+      const links=raw.liquidations?.liquidation===undefined?[]:Array.isArray(raw.liquidations.liquidation)?raw.liquidations.liquidation:[raw.liquidations.liquidation];
+      raw.liquidations={liquidation:[...links,{date:h.datePayment,sourceAgenda:'bank',sourceDocument:{id},amount:l.amount,foreignCurrencySource:l.amount}]};
       output.push({id:`${pack}-${index+1}`,state:'ok',data:this.failedWriteResponse?{state:'ok'}:{state:'ok',producedDetails:{id:String(id)}}});
     });
     this.onWrite?.(this);
@@ -109,10 +113,13 @@ describe('Bank account and exact matching policy',()=>{
     const rows=matchStatementPayments([payment(),payment(2)],'CZK',docs);
     expect(rows.map(r=>r.document?.id)).toEqual([1,2]);
   });
-  it('leaves partial/overpayment untouched and never jumps over older same-VS invoice',()=>{
-    for(const amount of [99,101])expect(matchStatementPayments([payment(1,{amount})],'CZK',[settlementDocument(invoice())])[0]!.status).toBe('unmatched');
+  it('partially settles the oldest same-VS invoice with a smaller payment, never an overpayment, and never jumps over it',()=>{
+    const [small]=matchStatementPayments([payment(1,{amount:99})],'CZK',[settlementDocument(invoice())]);
+    expect(small).toMatchObject({status:'matched',reason:'variableSymbol',document:{id:1},settlement:{kind:'partial',amount:9900,before:10000,after:100}});
+    const [over]=matchStatementPayments([payment(1,{amount:101})],'CZK',[settlementDocument(invoice())]);
+    expect(over).toMatchObject({status:'unmatched'});expect(over!.reason).toMatch(/převyšuje zbývající částku 100\.00.*nerozděluje/);
     const docs=[settlementDocument(invoice(1,200)),settlementDocument(invoice(2,100,{date:'2026-10-02'})),settlementDocument(invoice(3,100,{symVar:'other'}))];
-    expect(matchStatementPayments([payment()],'CZK',docs)[0]!.status).toBe('unmatched');
+    expect(matchStatementPayments([payment()],'CZK',docs)[0]).toMatchObject({status:'matched',document:{id:1},settlement:{kind:'partial',after:10000}});
   });
   it('falls back to one exact amount only when no VS candidate exists',()=>{
     expect(matchStatementPayments([payment(1,{variableSymbol:'other'})],'CZK',[settlementDocument(invoice())])[0]!.reason).toBe('amount');
@@ -124,17 +131,21 @@ describe('Bank account and exact matching policy',()=>{
   });
   it('does not give a VS-referenced invoice to another amount-only movement when the VS payment differs',()=>{
     for(const reverse of [false,true]) {
-      const payments=[payment(1,{amount:99}),payment(2,{variableSymbol:''})];
-      if(reverse) payments.reverse();
-      const rows=matchStatementPayments(payments,'CZK',[settlementDocument(invoice())]);
-      expect(rows.every(row=>row.status==='unmatched'&&!row.document)).toBe(true);
-      expect(rows.find(row=>!row.payment.variableSymbol)?.reason).toContain('VS jiného pohybu');
+      for(const amount of [99,101]){
+        const payments=[payment(1,{amount}),payment(2,{variableSymbol:''})];
+        if(reverse) payments.reverse();
+        const rows=matchStatementPayments(payments,'CZK',[settlementDocument(invoice())]);
+        const amountOnly=rows.find(row=>!row.payment.variableSymbol)!;
+        expect(amountOnly).toMatchObject({status:'unmatched'});expect(amountOnly.document).toBeUndefined();
+        expect(amountOnly.reason).toContain('VS jiného pohybu');
+        expect(rows.find(row=>row.payment.variableSymbol)!.status).toBe(amount===99?'matched':'unmatched');
+      }
     }
   });
   it('protects all documents sharing a referenced VS without blocking unrelated exact matches',()=>{
     const docs=[settlementDocument(invoice(1,200)),settlementDocument(invoice(2,100,{date:'2026-10-02'})),settlementDocument(invoice(3,300,{symVar:'999'}))];
     const rows=matchStatementPayments([payment(),payment(2,{variableSymbol:''}),payment(3,{variableSymbol:'',amount:300})],'CZK',docs);
-    expect(rows.map(row=>[row.status,row.document?.id])).toEqual([['unmatched',undefined],['unmatched',undefined],['matched',3]]);
+    expect(rows.map(row=>[row.status,row.document?.id,row.settlement?.kind])).toEqual([['matched',1,'partial'],['unmatched',undefined,undefined],['matched',3,'full']]);
   });
   it('leaves same-amount rows competing for one document untouched',()=>{
     const rows=matchStatementPayments([payment(1,{variableSymbol:''}),payment(2,{variableSymbol:'555'})],'CZK',[settlementDocument(invoice())]);
@@ -240,8 +251,8 @@ describe('Bank statement processing and verification',()=>{
     }
   });
   it('creates nothing when all rows are unmatched',async()=>{
-    const client=new Client(),result=await run(client,input({payments:[payment(1,{amount:99})]}));
-    expect(result).toMatchObject({ok:true,settled:0,unmatched:1,annotatedPdf:{path:source,marked:0}});expect(client.writes).toHaveLength(0);
+    const client=new Client(),result=await run(client,input({payments:[payment(1,{amount:101}),payment(2,{amount:1,variableSymbol:'999'})]}));
+    expect(result).toMatchObject({ok:true,settled:0,unmatched:2,annotatedPdf:{path:source,marked:0}});expect(client.writes).toHaveLength(0);
   });
   it('retries a processed or renamed PDF without another bank record',async()=>{
     const client=new Client(),first=await run(client);const copy=join(dir,'renamed.pdf');await writeFile(copy,await readFile(source));
@@ -546,7 +557,7 @@ describe('Bank write response outcomes (real parser)',()=>{
       expect(row.write.importErrors).toHaveLength(1);expect(row.write.importWarnings[0]).toMatchObject({errno:'603',valueProduced:'1Bv'});
       expect(row.reason).toMatch(/odmítla.*neproběhla/s);
     }
-    expect(result.message).toMatch(/odmítla 34/);expect(result.message).toMatch(/neuhrazený/);
+    expect(result.message).toMatch(/odmítla 34/);expect(result.message).toContain('neuhrazená část dokladu');
     expect(client.writes).toHaveLength(1);expect(client.banks).toHaveLength(0);expect(invoiceSnapshot(client)).toBe(before);
     expect(JSON.stringify(result).length).toBeLessThan(60_000);
   });
@@ -743,5 +754,168 @@ describe('Bank text, partner and movement field from the settled document',()=>{
   it('partnerIdentityOf normalizes linked ID, inline fields and country code',()=>{
     expect(partnerIdentityOf({invoiceHeader:{partnerIdentity:PARTNER}})).toEqual({id:5,address:{company:'Dodavatel & syn s.r.o.',city:'Brno',street:'Hlavní 1',zip:'60200',ico:'12345679',dic:'CZ12345679',country:'CZ'}});
     expect(partnerIdentityOf({bankHeader:{partnerIdentity:{id:'0'}}})).toBeUndefined();expect(partnerIdentityOf({bankHeader:{}})).toBeUndefined();
+  });
+});
+
+describe('Partial settlement of same-VS payments',()=>{
+  const docRemaining=(c:Client,id=1)=>c.invoices.find(r=>head(r).id===id)!.invoiceHeader.liquidation;
+  const links=(c:Client,id=1)=>{const l=c.invoices.find(r=>head(r).id===id)!.liquidations?.liquidation;return l===undefined?[]:Array.isArray(l)?l:[l];};
+  it('settles a smaller VS payment, leaves the rest open and records the verified balance in the marker',async()=>{
+    const client=new Client();
+    const preview=await run(client,input({execute:false,payments:[payment(1,{amount:40})]}));
+    expect(preview).toMatchObject({matched:1,partial:1});expect(preview.message).toMatch(/částečné úhrady/);
+    expect(preview.rows[0]).toMatchObject({status:'matched',settlement:{kind:'partial',amount:'40.00',remainingBefore:'100.00',remainingAfter:'60.00'}});
+    const result=await run(client,input({payments:[payment(1,{amount:40})]}));
+    expect(result).toMatchObject({ok:true,settled:1,partial:1,annotatedPdf:{marked:1}});
+    expect(result.rows[0]).toMatchObject({status:'settled',verified:true,settlement:{kind:'partial',remainingAfter:'60.00',documentRemaining:'60.00'}});
+    expect(result.rows[0].reason).toMatch(/zlikvidována celá; doklad FP1 zůstává otevřený, zbývá 60\.00/);
+    const header=client.writes[0]!.operations[0].header;
+    expect(header.liquidations).toEqual([{agenda:'receivedInvoice',id:1,amount:40}]);
+    expect(header.intNote).toMatch(/^MCP-BANK:[0-9a-f]{32}\|receivedInvoice:1\|before=100\.00$/);
+    expect(docRemaining(client)).toEqual({date:'2026-10-15',amountHome:'60.00'});
+  });
+  it('settles the exact remainder of a partly paid invoice in a later statement',async()=>{
+    const client=new Client();await run(client,input({payments:[payment(1,{amount:40})]}));
+    const second=await run(client,input({statementPeriod:'2026-11',dateStatement:'2026-11-30',payments:[payment(1,{amount:60,date:'2026-11-10'})]}));
+    expect(second).toMatchObject({ok:true,settled:1,partial:0});
+    expect(second.rows[0]).toMatchObject({settlement:{kind:'full',remainingBefore:'60.00',remainingAfter:'0.00',documentRemaining:'0.00'}});
+    expect(docRemaining(client)).toEqual({date:'2026-11-10'});expect(links(client)).toHaveLength(2);
+  });
+  it('consumes the oldest invoice by two partials in statement order, then the next one, writing each chain step after the previous',async()=>{
+    const client=new Client();client.invoices=[invoice(2,50,{date:'2026-09-20'}),invoice(1,100)];
+    const payments=[payment(1,{amount:30}),payment(2,{amount:70}),payment(3,{amount:50}),payment(4,{amount:10,variableSymbol:'555'})];
+    client.invoices.push(invoice(3,10,{symVar:'555'}));
+    const preview=await run(client,input({execute:false,payments}));
+    expect(preview.rows.map((r:Fields)=>[r.status,r.document?.id,r.settlement?.kind,r.settlement?.remainingAfter])).toEqual([['matched',1,'partial','70.00'],['matched',1,'full','0.00'],['matched',2,'full','0.00'],['matched',3,'full','0.00']]);
+    const result=await run(client,input({payments}));
+    expect(result).toMatchObject({ok:true,settled:4,partial:1});
+    expect(client.writes.map(w=>w.operations.map((o:Fields)=>o.requestId))).toEqual([['movement-1','movement-4'],['movement-2'],['movement-3']]);
+    expect(result.write.stages.map((s:Fields)=>s.movements)).toEqual([[1,4],[2],[3]]);
+    expect(client.writes.map(w=>w.operations.map((o:Fields)=>o.header.intNote.split('|').slice(1).join('|')))).toEqual([['receivedInvoice:1|before=100.00','receivedInvoice:3|before=10.00'],['receivedInvoice:1|before=70.00'],['receivedInvoice:2|before=50.00']]);
+    expect(result.rows.map((r:Fields)=>r.settlement.documentRemaining)).toEqual(['0.00','0.00','0.00','0.00']);
+    // Retry: every marker and link is verified again, nothing is written.
+    const retry=await run(client,input({payments}));
+    expect(retry).toMatchObject({ok:true,settled:4,createdIds:[]});expect(client.writes).toHaveLength(3);
+    expect(retry.rows[0].settlement).toMatchObject({kind:'partial',remainingBefore:'100.00',remainingAfter:'70.00',documentRemaining:'0.00'});
+  });
+  it('blocks an overpayment and every later movement of its VS chain, without writing',async()=>{
+    const client=new Client();client.invoices=[invoice(1,100),invoice(2,100,{date:'2026-10-02'})];
+    const result=await run(client,input({payments:[payment(1,{amount:150}),payment(2,{amount:40})]}));
+    expect(result.rows.map((r:Fields)=>r.status)).toEqual(['unmatched','needs_review']);
+    expect(result.rows[0].reason).toMatch(/převyšuje.*nerozděluje/);expect(result.rows[1].reason).toMatch(/Předchozí pohyb 1/);
+    expect(client.writes).toHaveLength(0);
+  });
+  it('mixes full and partial VS payments in one pack',async()=>{
+    const client=new Client();client.invoices=[invoice(1,100),invoice(2,200,{symVar:'456'})];
+    const result=await run(client,input({payments:[payment(1),payment(2,{amount:'120.50',variableSymbol:'456'})]}));
+    expect(result).toMatchObject({ok:true,settled:2,partial:1});expect(client.writes).toHaveLength(1);
+    expect(result.rows.map((r:Fields)=>[r.settlement.kind,r.settlement.documentRemaining])).toEqual([['full','0.00'],['partial','79.50']]);
+    expect(result.write).toMatchObject({attempted:2,created:2});expect(result.write).not.toHaveProperty('stages');
+  });
+  it('keeps the amount and date fallback exact for payments without a matching VS',()=>{
+    const docs=[settlementDocument(invoice(1,100,{symVar:'999'}))];
+    for(const variableSymbol of ['','other'])expect(matchStatementPayments([payment(1,{amount:40,variableSymbol})],'CZK',docs)[0]!.status).toBe('unmatched');
+    const due=(id:number,d:string)=>settlementDocument(invoice(id,100,{symVar:'',paymentType:{paymentType:'draft'},dateDue:d}));
+    expect(matchStatementPayments([payment(1,{amount:40,variableSymbol:'',date:'2026-10-14'})],'CZK',[due(1,'2026-10-14'),due(2,'2026-10-15')])[0]!.status).toBe('unmatched');
+  });
+  it('stops before any write when the balance of a partially paid target changes after the preview',async()=>{
+    const client=new Client();
+    client.onList=requests=>{if(requests.some(r=>r.filter?.id)&&!client.writes.length)client.invoices[0]!.invoiceHeader.liquidation={date:'2026-10-01',amountHome:'90.00'};};
+    await expect(run(client,input({payments:[payment(1,{amount:40}),payment(2,{amount:60})]}))).rejects.toThrow(/invoice changed.*Nothing was written/);
+    expect(client.writes).toHaveLength(0);
+  });
+  it('does not write a later partial when the earlier one of its chain was rejected; a rerun completes both',async()=>{
+    const client=new Client();client.applyWrite=()=>client.writes.length>1;
+    const payments=[payment(1,{amount:40}),payment(2,{amount:60})];
+    const first=await run(client,input({payments}));
+    expect(first.rows.map((r:Fields)=>r.status)).toEqual(['rejected','needs_review']);
+    expect(first.rows[1]).toMatchObject({doNotRetry:false});expect(first.rows[1].reason).toMatch(/Nezapsáno: předchozí pohyb 1.*nový náhled/);
+    expect(first.write).toMatchObject({attempted:1,rejected:1,notWritten:1});expect(first.message).toMatch(/1 dalších pohybů/);
+    expect(client.writes).toHaveLength(1);expect(client.banks).toHaveLength(0);
+    client.applyWrite=undefined;
+    const rerun=await run(client,input({payments}));
+    expect(rerun).toMatchObject({ok:true,settled:2});expect(docRemaining(client)).toEqual({date:'2026-10-15'});
+  });
+  it('keeps an accepted partial settled when the next payment on the same invoice is rejected',async()=>{
+    const client=new Client();client.applyWrite=()=>client.writes.length===1;
+    const result=await run(client,input({payments:[payment(1,{amount:40}),payment(2,{amount:60})]}));
+    expect(result.rows.map((r:Fields)=>r.status)).toEqual(['settled','rejected']);
+    expect(result.rows[0]).toMatchObject({verified:true,settlement:{kind:'partial',documentRemaining:'60.00'}});
+    expect(result).toMatchObject({settled:1,partial:1,rejected:1,annotatedPdf:{marked:1}});
+  });
+  it('does not write the next chain step when the earlier response was lost, and a rerun verifies and continues',async()=>{
+    const client=new Client();client.onWrite=c=>{if(c.writes.length===1)throw Error('Response lost after POHODA wrote');};
+    const payments=[payment(1,{amount:40}),payment(2,{amount:60})];
+    const first=await run(client,input({payments}));
+    expect(first.rows.map((r:Fields)=>r.status)).toEqual(['write_uncertain','needs_review']);
+    expect(first.rows[0]).toMatchObject({bankId:100,write:{outcome:'missing',reconciliation:{bankRecordFound:true}}});
+    expect(client.writes).toHaveLength(1);expect(first.annotatedPdf.marked).toBe(0);
+    client.onWrite=undefined;
+    const rerun=await run(client,input({payments}));
+    expect(rerun).toMatchObject({ok:true,settled:2});expect(client.writes).toHaveLength(2);expect(client.banks).toHaveLength(2);
+    expect(rerun.rows[0].settlement).toMatchObject({kind:'partial',remainingBefore:'100.00'});
+  });
+  it('does not write a later chain step when the balance after the earlier one differs from the plan',async()=>{
+    const client=new Client();client.onWrite=c=>{if(c.writes.length===1)c.invoices[0]!.invoiceHeader.liquidation={date:'2026-10-15',amountHome:'59.00'};};
+    const result=await run(client,input({payments:[payment(1,{amount:40}),payment(2,{amount:60})]}));
+    expect(result.rows[1]).toMatchObject({status:'needs_review',doNotRetry:false});expect(result.rows[1].reason).toMatch(/zůstatek dokladu receivedInvoice:1 je 59\.00.*60\.00/);
+    expect(client.writes).toHaveLength(1);
+    // The first one is not settled either: its link does not explain the balance change.
+    expect(result.rows[0]).toMatchObject({status:'needs_review',verified:false,doNotRetry:true});
+  });
+  it.each(['date','symVar'])('does not write a later partial after the document %s changes',async(field)=>{
+    const client=new Client();
+    client.onWrite=c=>{if(c.writes.length===1)c.invoices[0]!.invoiceHeader[field]=field==='date'?'2026-09-02':'999';};
+    const result=await run(client,input({payments:[payment(1,{amount:40}),payment(2,{amount:60})]}));
+    expect(result.rows[1]).toMatchObject({status:'needs_review',doNotRetry:false});
+    expect(result.rows[1].reason).toMatch(/VS, datum nebo stav/);
+    expect(client.writes).toHaveLength(1);
+  });
+  it.each([
+    ['balance not reduced',(c:Client)=>{c.invoices[0]!.invoiceHeader.liquidation={amountHome:'100.00'};}],
+    ['link amount differs',(c:Client)=>{links(c)[0].amount='39.00';}],
+    ['link date differs',(c:Client)=>{links(c)[0].date='2026-10-16';}],
+    ['link missing',(c:Client)=>{delete c.invoices[0]!.liquidations;}],
+    ['unexplained extra link',(c:Client)=>{c.invoices[0]!.liquidations.liquidation.push({date:'2026-10-15',sourceAgenda:'bank',sourceDocument:{id:999},amount:'10.00'});c.invoices[0]!.invoiceHeader.liquidation={date:'2026-10-15',amountHome:'50.00'};}]
+  ])('never settles a partial on read-back mismatch: %s',async(_,change)=>{
+    const client=new Client();client.onWrite=change;
+    const result=await run(client,input({payments:[payment(1,{amount:40})]}));
+    expect(result.rows[0]).toMatchObject({status:'needs_review',verified:false,doNotRetry:true,bankId:100});expect(result.annotatedPdf.marked).toBe(0);
+  });
+  it('verifies an unchanged retry after the invoice was paid off by a later payment',async()=>{
+    const client=new Client();const args=input({payments:[payment(1,{amount:40})]});
+    expect((await run(client,args)).settled).toBe(1);
+    // Later settlement elsewhere (another statement or manual): remaining drops to zero with a foreign link.
+    client.invoices[0]!.invoiceHeader.liquidation={date:'2026-11-05'};
+    client.invoices[0]!.liquidations.liquidation.push({date:'2026-11-05',sourceAgenda:'bank',sourceDocument:{id:555},amount:'60.00'});
+    const retry=await run(client,args);
+    expect(retry).toMatchObject({ok:true,settled:1,createdIds:[]});expect(client.writes).toHaveLength(1);
+    expect(retry.rows[0].settlement).toEqual({kind:'partial',amount:'40.00',remainingBefore:'100.00',remainingAfter:'60.00',documentRemaining:'0.00'});
+    // A balance above what this payment left is not proof of the liquidation.
+    client.invoices[0]!.invoiceHeader.liquidation={date:'2026-11-05',amountHome:'61.00'};
+    expect((await run(client,args)).rows[0]).toMatchObject({status:'needs_review',verified:false});expect(client.writes).toHaveLength(1);
+    client.invoices[0]!.invoiceHeader.liquidation={date:'2026-11-05',amountHome:'-1.00'};
+    expect((await run(client,args)).rows[0]).toMatchObject({status:'needs_review',verified:false});expect(client.writes).toHaveLength(1);
+  });
+  it('keeps legacy markers without a recorded balance on the exact-payment rule',async()=>{
+    const client=new Client();await run(client);
+    const bank=client.banks[0]!.bankHeader;bank.intNote=bank.intNote.replace(/\|before=100\.00$/,'');
+    expect(bank.intNote).toMatch(/^MCP-BANK:[0-9a-f]{32}\|receivedInvoice:1$/);
+    expect(await run(client)).toMatchObject({ok:true,settled:1,createdIds:[]});
+    client.invoices[0]!.invoiceHeader.liquidation={date:'2026-10-15',amountHome:'5.00'};
+    expect((await run(client)).rows[0]).toMatchObject({status:'needs_review',verified:false});
+    bank.intNote=`${bank.intNote}|before=abc`;
+    expect((await run(client)).rows[0]).toMatchObject({status:'needs_review',doNotRetry:true});expect(client.writes).toHaveLength(1);
+  });
+  it('keeps a partial payment in daňová evidence for review, and later movements of the chain too',async()=>{
+    const client=new Client();client.unitType='singleEntry';
+    const result=await run(client,input({payments:[payment(1,{amount:40}),payment(2,{amount:60})]}));
+    expect(result.rows.map((r:Fields)=>r.status)).toEqual(['needs_review','needs_review']);
+    expect(result.rows[0].reason).toMatch(/Částečná úhrada v daňové evidenci/);expect(result.rows[1].reason).toMatch(/částečně uhrazen|Předchozí pohyb 1/);
+    expect(client.writes).toHaveLength(0);
+  });
+  it('writes the real partial liquidation XML through the shared builder',()=>{
+    const xml=buildBankLiquidationDetail([{agenda:'receivedInvoice',id:1,amount:'40.00'}],'CZK','doubleEntry');
+    expect(xml[0]!['bnk:bankLiquidationItem']).toEqual({'bnk:settingsLiquidation':{'bnk:sourceAgenda':'receivedInvoice','bnk:sourceDocument':{'typ:id':1},'bnk:liquidationPrice':40},'bnk:liquidationItem':{'bnk:quantity':1,'bnk:homeCurrency':{'bnk:unitPrice':40}}});
   });
 });

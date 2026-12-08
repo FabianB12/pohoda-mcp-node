@@ -86,6 +86,8 @@ describe("Canonical MCP operator guide", () => {
       expect(guide.bankStatements.workflow).toContain("extract_pdf_text");
       expect(guide.bankStatements.matching).toContain("+/-5 calendar days inclusive");
       expect(guide.bankStatements.matching).toContain("Never choose the nearest");
+      expect(guide.bankStatements.matching).toContain("smaller payments partially settle");
+      expect(guide.bankStatements.completion).toContain("never call the invoice fully paid when a balance remains");
       expect(guide.bankStatements.matchingDates).toContain("undatedDocuments");
       expect(guide.scannedDocuments.textExtraction).toContain("pdftotext installation is not required");
       expect(tools.tools.find(tool => tool.name === "extract_pdf_text")?.annotations?.readOnlyHint).toBe(true);

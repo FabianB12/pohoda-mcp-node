@@ -293,8 +293,11 @@ amount, direction, variable symbol and margin position for a check mark.
   bypassed with raw XML or other tools.
 - The statement's own account must match exactly one account in the selected unit;
   no default or counterparty account is substituted.
-- Matching tries the variable symbol first, oldest unpaid document first. If that
-  document's remaining amount differs, nothing is done. With no matching symbol,
+- Matching tries the variable symbol first, oldest unpaid document first. In
+  double-entry units a smaller payment partially settles that document, leaving the
+  unpaid balance open. Later same-VS payments continue from the reduced balance;
+  overpayments are not split and hold subsequent payments of that VS for review.
+  DE partial VAT allocation still requires verification. With no matching symbol,
   a globally unique exact amount still matches. Repeated exact amounts can be
   separated by the card purchase date or transfer due date within ±5 calendar days:
   both the payment and document must have exactly one candidate. There is no
@@ -302,7 +305,8 @@ amount, direction, variable symbol and margin position for a check mark.
   a document referenced by another payment's VS cannot be taken by an amount match.
 - Statement numbers are `001`–`012` from the statement month. Original transaction
   numbers and payment dates are retained.
-- Completion requires both zero invoice balance and its link to the new bank record.
+- Completion requires a verified link to the new bank record and an equal reduction
+  in the invoice balance; partial payments leave the remaining debt open.
   Only verified payments get a check in a separate PDF copy; the original stays intact.
 - Retrying recognizes prior marked bank records. An old, unverified bank entry is
   reported for review and is never silently duplicated.

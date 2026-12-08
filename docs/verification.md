@@ -364,3 +364,30 @@ Offline tests cover parsed invoice XML, late cards, all date-source priorities,
 states, protected VS, a 1000-payment batch and changed date/method before writing.
 These tests use synthetic POHODA responses. No client statement/export was
 provided, and the new date rule has not been run against live POHODA.
+
+### Partial bank payments with a matching variable symbol
+
+Double-entry units now allow a matching-VS payment below the oldest open
+document's remaining balance. The payment is allocated in full and the document
+keeps the unpaid balance. Further payments with that VS consume the remainder
+in statement order; overpayments are not split, and unresolved earlier movements
+hold subsequent movements of that VS for review. Amount/date fallbacks remain
+exact-only.
+
+Dependent movements are written in stages, with fresh balance and identity checks
+between stages. Read-back requires each bank link's exact amount/date and verifies
+that new links explain the balance reduction. A failed sibling payment does not
+invalidate a verified partial payment. New markers record the balance immediately
+before the movement; retries remain valid after later payments and never recreate
+an existing bank record. Legacy markers retain their full-payment verification.
+
+Offline coverage includes several partials on one document, advancing to the next
+document, rejected/lost responses, changed balances and identities between stages,
+incorrect read-back links, later settlement and retries. The existing live rules
+fixture now uses an overpayment to test that the oldest document is not skipped;
+that revised live case has not been executed.
+
+DE partial payments remain `needs_review`: the XML allocation of a partial payment
+between VAT and base is not verified. The user deferred the proposed demo test.
+No VM was started and no client or demo accounting records were written for this
+change. The previously verified full-payment DE path remains available.

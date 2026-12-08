@@ -145,13 +145,17 @@ describe('Date disambiguation of repeated exact amounts', () => {
   });
   it('keeps documents referenced by another movement\'s VS as competitors that are never taken', () => {
     const docs = [transfer(1, '2026-10-10', 500, { symVar: '777' }), transfer(2, '2026-12-31')];
-    // The VS movement has another amount: FP1 stays reserved for review, not for the amount/date match.
+    // The VS movement has another amount (smaller: partial, larger: review): FP1 is never free for the amount/date match.
     const rows = matchStatementPayments([pay(1, '2026-10-11'), pay(2, '2026-10-12', 499, { variableSymbol: '777' })], 'CZK', docs);
-    expect(plan(rows)).toEqual([[1, 'unmatched', null, null], [2, 'unmatched', null, null]]);
+    expect(plan(rows)).toEqual([[1, 'unmatched', null, null], [2, 'matched', 1, null]]);
+    expect(rows[1]!.settlement).toEqual({ kind: 'partial', amount: 49900, before: 50000, after: 100 });
     expect(rows[0]!.reason).toMatch(/VS jiného pohybu/);
+    const over = matchStatementPayments([pay(1, '2026-10-11'), pay(2, '2026-10-12', 501, { variableSymbol: '777' })], 'CZK', docs);
+    expect(plan(over)).toEqual([[1, 'unmatched', null, null], [2, 'unmatched', null, null]]);
+    expect(over[0]!.reason).toMatch(/VS jiného pohybu/);expect(over[1]!.reason).toMatch(/převyšuje/);
     // It still competes: a movement near both FP1 and FP3 is ambiguous, not given to FP3.
     const competing = matchStatementPayments([pay(1, '2026-10-12'), pay(2, '2026-12-30'), pay(3, '2026-10-20', 499, { variableSymbol: '777' })], 'CZK', [...docs, transfer(3, '2026-10-14')]);
-    expect(plan(competing)).toEqual([[1, 'unmatched', null, null], [2, 'matched', 2, { basis: 'transferDue', date: '2026-12-31', days: -1 }], [3, 'unmatched', null, null]]);
+    expect(plan(competing)).toEqual([[1, 'unmatched', null, null], [2, 'matched', 2, { basis: 'transferDue', date: '2026-12-31', days: -1 }], [3, 'matched', 1, null]]);
     expect(competing[0]!.reason).toMatch(/počet dokladů.*: 2/);
   });
   it('does not change a globally unique amount or VS oldest-first matching', () => {
@@ -163,9 +167,12 @@ describe('Date disambiguation of repeated exact amounts', () => {
     const vs = matchStatementPayments([pay(1, '2026-10-15', 500, { variableSymbol: '42' })], 'CZK', vsDocs);
     expect(plan(vs)).toEqual([[1, 'matched', 1, null]]);
     expect(vs[0]!.reason).toBe('variableSymbol');
-    // A VS payment with a different amount does not fall back to a date match.
+    // A smaller VS payment partially settles the oldest document; it never falls back to a date match.
     const partial = matchStatementPayments([pay(1, '2026-10-15', 250, { variableSymbol: '42' })], 'CZK', vsDocs);
-    expect(plan(partial)).toEqual([[1, 'unmatched', null, null]]);
+    expect(plan(partial)).toEqual([[1, 'matched', 1, null]]);
+    expect(partial[0]!.settlement).toEqual({ kind: 'partial', amount: 25000, before: 50000, after: 25000 });
+    // A larger one is not split and not matched by date either.
+    expect(plan(matchStatementPayments([pay(1, '2026-10-15', 600, { variableSymbol: '42' })], 'CZK', vsDocs))).toEqual([[1, 'unmatched', null, null]]);
   });
   it('requires the same direction and currency for the date pass', () => {
     const docs = [transfer(1, '2026-10-14'), transfer(2, '2026-10-14', 500, { invoiceType: 'issuedInvoice' }), transfer(3, '2026-03-01')];

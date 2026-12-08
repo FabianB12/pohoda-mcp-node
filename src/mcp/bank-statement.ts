@@ -3,7 +3,7 @@ import { resolve, dirname, basename, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { PohodaClient, WriteBatchOperation } from '../pohoda/client.js';
 import type { TransportOptions } from '../pohoda/transport.js';
-import { toMinorUnits, moneyValue, sumHomeCurrency, sumHomeCurrencyMinor, homeSummaryFields } from '../pohoda/money.js';
+import { toMinorUnits, formatMinorUnits, moneyValue, sumHomeCurrency, sumHomeCurrencyMinor, homeSummaryFields } from '../pohoda/money.js';
 import { SETTLEMENT_AGENDAS, composeLiquidationText, documentPurpose, findLiveAccountingUnit, followsLiquidationText, learnLiquidationConvention, partnerDifferences, partnerIdentityOf, sourceVatBuckets, statementMonthNumber, validateBankHeaderText, type AccountingMode, type LiquidationTextConvention, type SettlementAgenda } from '../pohoda/bank-settlement.js';
 import { recordsIn, retryMarkersIn, scanExpenseAgendas } from './expense-import.js';
 import { SOURCE_NOTE_PREFIX } from '../pohoda/expense-policy.js';
@@ -245,7 +245,32 @@ function lowerBound(values: number[], target: number): number {
 const inWindow = (sorted: number[], day: number) => lowerBound(sorted, day + DATE_MATCH_WINDOW_DAYS + 1) - lowerBound(sorted, day - DATE_MATCH_WINDOW_DAYS);
 const MAX_UNDATED_REFS = 10;
 
-type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | 'needs_review'; reason: string; document?: SettlementDocument; blockedBy?: DocumentRef[]; dateMatch?: DateMatch; undatedDocuments?: DocumentRef[] };
+/**
+ * Planned liquidation of one movement, in minor units: the document's remaining amount
+ * immediately before this movement (after earlier movements of the same statement)
+ * and after it. partial = the payment is fully liquidated, the document stays open.
+ */
+export type SettlementPlan = { kind: 'full' | 'partial'; amount: number; before: number; after: number };
+/** chain: direction|currency|VS of a VS match; its movements consume the same documents in statement order. */
+type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | 'needs_review'; reason: string; document?: SettlementDocument; blockedBy?: DocumentRef[]; dateMatch?: DateMatch; undatedDocuments?: DocumentRef[]; settlement?: SettlementPlan; chain?: string };
+const plan = (amount: number, before: number): SettlementPlan => ({ kind: amount === before ? 'full' : 'partial', amount, before, after: before - amount });
+const money = (minorValue: number) => formatMinorUnits(minorValue);
+/**
+ * A VS chain allocates in statement order, so a later movement depends on every
+ * earlier one. Once a chain movement is not matched (unmatched, needs_review, or
+ * downgraded after matching), later matched movements of the chain are not written.
+ */
+export function blockAfterUnresolvedChain(rows: { status: string; reason?: string; chain?: string; payment: StatementPayment; doNotRetry?: boolean }[]): void {
+  const blocked = new Map<string, number>();
+  for (const row of rows) {
+    if (!row.chain) continue;
+    const by = blocked.get(row.chain);
+    if (by !== undefined && row.status === 'matched') {
+      Object.assign(row, { status: 'needs_review', reason: `Předchozí pohyb ${by} se stejným VS není spárován ani zapsán; rozdělení dalších plateb na doklady by na něm záviselo. Nezapisuje se.`, doNotRetry: false });
+    }
+    if (row.status !== 'matched' && by === undefined) blocked.set(row.chain, row.payment.movement);
+  }
+}
 /**
  * Unknown documents never match, but they block every payment they could
  * compete for: the same direction/currency and VS, or (for amount-only rows)
@@ -254,6 +279,8 @@ type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | '
 export function matchStatementPayments(payments: StatementPayment[], currency: string, documents: SettlementDocument[], unknown: UnknownDocument[] = []): MatchRow[] {
   const reserved = new Set<string>();
   const referencedByVS = new Set<string>();
+  // Planned remaining per VS-matched document and the first unresolved movement per VS chain.
+  const planned = new Map<string, number>(), chainBlocked = new Map<string, number>();
   const eligible = documents.filter(d => d.remaining > 0 && !isCancelled(header(d.raw)));
   const blockers = unknown.filter(u => u.currency === currency);
   const byVS = new Map<string, SettlementDocument[]>(), byAmount = new Map<string, SettlementDocument[]>();
@@ -285,10 +312,26 @@ export function matchStatementPayments(payments: StatementPayment[], currency: s
       continue;
     }
     if (vsList) {
-      const open = vsList.filter(d => !reserved.has(key(d)));
-      // Never jump over an older unpaid document sharing this variable symbol.
-      if (open[0]?.remaining === amount) { row.status = 'matched'; row.reason = 'variableSymbol'; row.document = open[0]!; reserved.add(key(open[0]!)); }
-      else row.reason = open.length ? 'VS souhlasí, ale nejstarší doklad má jinou zbývající částku.' : 'Doklady s tímto VS již páruje jiný pohyb výpisu.';
+      const chain = `${payment.direction}|${currency}|${symbol}`;
+      row.chain = chain;
+      if (chainBlocked.has(chain)) {
+        row.status = 'needs_review';
+        row.reason = `Předchozí pohyb ${chainBlocked.get(chain)} se stejným VS není spárován; rozdělení dalších plateb na doklady by na něm záviselo. Nezapisuje se.`;
+        continue;
+      }
+      // Never jump over an older open document sharing this variable symbol: the
+      // oldest one takes payments (exact or smaller) until its planned remaining is zero.
+      const oldest = vsList.find(d => (planned.get(key(d)) ?? d.remaining) > 0);
+      if (!oldest) { row.reason = 'Doklady s tímto VS již páruje jiný pohyb výpisu.'; continue; }
+      const before = planned.get(key(oldest)) ?? oldest.remaining;
+      if (amount > before) {
+        row.reason = `Platba převyšuje zbývající částku ${money(before)} nejstaršího dokladu ${oldest.number} se stejným VS; přeplatek se nerozděluje ani nepáruje.`;
+        chainBlocked.set(chain, payment.movement);
+        continue;
+      }
+      Object.assign(row, { status: 'matched', reason: 'variableSymbol', document: oldest, settlement: plan(amount, before) });
+      // A partially paid document stays a competitor of amount-only rows (it is VS-referenced, so never taken by them).
+      planned.set(key(oldest), before - amount); if (before === amount) reserved.add(key(oldest));
       continue;
     }
     const amountKey = `${payment.direction}|${currency}|${amount}`;
@@ -312,7 +355,7 @@ export function matchStatementPayments(payments: StatementPayment[], currency: s
     else if (sameAmount.length === 1 && list.length === 1) {
       const row = list[0]!;
       if (referencedByVS.has(key(sameAmount[0]!))) row.reason = 'Na doklad odkazuje VS jiného pohybu výpisu; nelze jej převzít pouze podle částky.';
-      else { row.status = 'matched'; row.reason = 'amount'; row.document = sameAmount[0]!; reserved.add(key(sameAmount[0]!)); }
+      else { Object.assign(row, { status: 'matched', reason: 'amount', document: sameAmount[0]!, settlement: plan(amount, sameAmount[0]!.remaining) }); reserved.add(key(sameAmount[0]!)); }
     } else matchByDate(list, sameAmount, dateOf, referencedByVS, reserved);
   }
   return rows;
@@ -346,7 +389,7 @@ function matchByDate(list: MatchRow[], candidates: SettlementDocument[], dateOf:
     const pick = dated[first]!;
     if (inWindow(paymentDays, pick.day) > 1) { row.reason = `${plural}; doklad ${pick.document.number} je v rozmezí ±${DATE_MATCH_WINDOW_DAYS} dní od více pohybů výpisu.`; continue; }
     if (referencedByVS.has(key(pick.document))) { row.reason = 'Na doklad odkazuje VS jiného pohybu výpisu; nelze jej převzít podle částky a data.'; continue; }
-    Object.assign(row, { status: 'matched', reason: 'amountDate', document: pick.document, dateMatch: { basis: pick.basis, date: pick.date, days: day - pick.day } });
+    Object.assign(row, { status: 'matched', reason: 'amountDate', document: pick.document, dateMatch: { basis: pick.basis, date: pick.date, days: day - pick.day }, settlement: plan(pick.document.remaining, pick.document.remaining) });
     reserved.add(key(pick.document));
   }
 }
@@ -427,38 +470,41 @@ export class BankStatementService {
         else fresh.push(payment);
         continue;
       }
-      const raw = hits[0]!, h = header(raw);
-      const marker = text(h.intNote).split(/\r?\n/).find(line => line.startsWith(`${expectedMarker}|`))!;
-      if (!this.bankFactsMatch(raw, input, payment, account)) {
+      const raw = hits[0]!, h = header(raw), lines = markerLines(text(h.intNote), expectedMarker);
+      if (lines.length !== 1 || lines[0]!.invalid || !this.bankFactsMatch(raw, input, payment, account)) {
         rows.push({ movement: payment.movement, status: 'needs_review', bankId: Number(h.id), doNotRetry: true, reason: 'Bankovní pohyb již existuje; bez ověřené vazby jej nelze znovu zapsat.' });
         continue;
       }
-      const doc = documentIndex.get(marker.slice(expectedMarker.length + 1));
-      rows.push({ movement: payment.movement, status: 'existing', bankId: Number(h.id), document: doc, payment, marker });
+      const doc = documentIndex.get(lines[0]!.docKey);
+      rows.push({ movement: payment.movement, status: 'existing', bankId: Number(h.id), document: doc, payment });
     }
     rows.push(...matchStatementPayments(fresh, input.currency, documents, unknown).map(p => ({ ...p, movement: p.payment.movement })));
+    const order = new Map(input.payments.map((p, i) => [p.movement, i]));
+    rows.sort((a, b) => order.get(a.movement)! - order.get(b.movement)!);
     if (unit.accountingMode === 'singleEntry') for (const row of rows.filter(r => r.status === 'matched')) {
-      const split = sourceVatBuckets(row.document.raw, row.payment.amount);
+      const split = singleEntrySplit(row.document.raw, row);
       if ('problem' in split) { row.status = 'needs_review'; row.reason = split.problem; }
       else row.vat = split.buckets;
     }
     for (const row of rows.filter(r => r.status === 'matched')) planBankFields(row, row.document.raw, convention);
+    // A downgraded VS movement invalidates the allocation of later movements of its chain.
+    blockAfterUnresolvedChain(rows as any);
     for (const issue of issues) {
       const movements = rows.filter(r => r.blockedBy?.some((b: DocumentRef) => b.agenda === issue.agenda && b.id === issue.id && b.number === issue.number)).map(r => r.movement);
       if (movements.length) issue.movements = movements;
     }
-    const order = new Map(input.payments.map((p, i) => [p.movement, i]));
-    rows.sort((a, b) => order.get(a.movement)! - order.get(b.movement)!);
     const toWrite = rows.filter(r => r.status === 'matched');
     const diagnostics = publicDiagnostics(issues);
     if (!input.execute) {
-      const review = rows.filter(r => r.status === 'needs_review').length;
-      return { ok: true, state: 'planned', accountingUnit, account: { id: account.id, ids: account.ids }, statementNumber, bankTextConvention: convention, matched: toWrite.length, unmatched: rows.filter(r => r.status === 'unmatched').length, needsReview: review, rows: rows.map(publicRow), ...(diagnostics ? { diagnostics } : {}),
-        message: `Náhled: likvidace zatím nebyla provedena. Zapsat lze jen ${toWrite.length} pohybů se stavem matched; nespárované a needs_review se nezapisují.${diagnostics ? ` ${diagnostics.unresolvedCount} dokladů má neověřený stav likvidace; blokují jen pohyby uvedené v blockedBy, ostatní plán zůstává platný.` : ''} execute=true jen v rámci pokynu uživatele zpracovat výpis a případného schválení hostitelem; zamítnutý zápis neobcházet.${unit.accountingMode ? '' : ` Typ účetní jednotky nelze ověřit (${unit.problem}); execute=true bude odmítnut před zápisem.`}` };
+      const review = rows.filter(r => r.status === 'needs_review').length, partial = toWrite.filter(r => r.settlement?.kind === 'partial').length;
+      return { ok: true, state: 'planned', accountingUnit, account: { id: account.id, ids: account.ids }, statementNumber, bankTextConvention: convention, matched: toWrite.length, partial, unmatched: rows.filter(r => r.status === 'unmatched').length, needsReview: review, rows: rows.map(publicRow), ...(diagnostics ? { diagnostics } : {}),
+        message: `Náhled: likvidace zatím nebyla provedena. Zapsat lze jen ${toWrite.length} pohybů se stavem matched; nespárované a needs_review se nezapisují.${partial ? ` ${partial} z nich jsou částečné úhrady: platba se zlikviduje celá a doklad zůstane otevřený se zbytkem settlement.remainingAfter.` : ''}${diagnostics ? ` ${diagnostics.unresolvedCount} dokladů má neověřený stav likvidace; blokují jen pohyby uvedené v blockedBy, ostatní plán zůstává platný.` : ''} execute=true jen v rámci pokynu uživatele zpracovat výpis a případného schválení hostitelem; zamítnutý zápis neobcházet.${unit.accountingMode ? '' : ` Typ účetní jednotky nelze ověřit (${unit.problem}); execute=true bude odmítnut před zápisem.`}` };
     }
     if (checksum(await readFile(input.sourcePdfPath)) !== pdf.sha256) throw new Error('Source statement changed; nothing was written.');
     const reportedIds = new Set<number>();
     let writeSummary: Fields | undefined, reconciliation: Fields | undefined;
+    /** Pre-write state of every written document: remaining amount and its existing payment links. */
+    const pre = new Map<string, { remaining: number; links: Fields[] }>();
     if (toWrite.length) {
       // Re-read exact targets once before writing. A changed currency, date,
       // symbol or balance invalidates the plan instead of silently rematching it.
@@ -466,7 +512,7 @@ export class BankStatementService {
       for (const row of toWrite) {
         const raw = refreshed.get(key(row.document)), state = raw && classifySettlementDocument(raw, row.document.agenda, true);
         const current = state?.kind === 'known' ? state.document : undefined;
-        if (!current || current.remaining !== minor(row.payment.amount) || current.currency !== row.document.currency || current.symbol !== row.document.symbol || current.date !== row.document.date || isCancelled(header(raw!))) {
+        if (!current || current.remaining !== row.document.remaining || current.currency !== row.document.currency || current.symbol !== row.document.symbol || current.date !== row.document.date || isCancelled(header(raw!))) {
           const detail = !raw ? 'doklad nebyl nalezen' : state?.kind === 'unknown' ? state.unknown.issue.problem : state?.kind === 'ignored' ? state.issue.problem : 'změnil se zůstatek, měna, VS, datum nebo storno';
           throw new Error(`An invoice changed; re-run matching. Nothing was written. (${row.document.agenda} #${row.document.id} ${row.document.number}: ${detail})`);
         }
@@ -476,55 +522,96 @@ export class BankStatementService {
           if ('problem' in now || now.basis !== row.dateMatch.basis || now.date !== row.dateMatch.date) throw new Error(`An invoice changed; re-run matching. Nothing was written. (${row.document.agenda} #${row.document.id} ${row.document.number}: změnila se forma úhrady nebo datum použité k párování${'problem' in now ? `: ${now.problem}` : ''})`);
         }
         if (unit.accountingMode === 'singleEntry') {
-          const split = sourceVatBuckets(raw!, row.payment.amount);
+          const split = singleEntrySplit(raw!, row);
           if ('problem' in split || JSON.stringify(split.buckets) !== JSON.stringify(row.vat)) throw new Error(`Rozpis DPH dokladu ${row.document.number} se změnil; zopakujte náhled. Nic nebylo zapsáno.`);
         }
         // Text and partner come from the freshly read document, never from the statement.
         if (!planBankFields(row, raw!, convention)) throw new Error(`${row.reason} Nic nebylo zapsáno.`);
+        pre.set(key(row.document), { remaining: current.remaining, links: bankLinks(raw!) });
       }
-      const operations: Extract<WriteBatchOperation, { tool: 'create_bank_document' }>[] = toWrite.map(row => ({
-        tool: 'create_bank_document', requestId: `movement-${row.movement}`, header: {
-          // No numberMovement: the movement field stays blank in POHODA; row.movement lives on in the marker.
-          type: row.payment.direction, account: String(account.ids), statementPeriod: input.statementPeriod, dateStatement: input.dateStatement, datePayment: row.payment.date, symVar: row.payment.variableSymbol || '', text: row.bankText,
-          ...(row.partner ? { partnerIdentity: row.partner } : {}),
-          intNote: `${this.marker(input, row.payment, account.id)}|${key(row.document)}`,
-          accountingMode: unit.accountingMode!, ...(input.currency !== 'CZK' ? { currency: input.currency } : {}), liquidations: [{ agenda: row.document.agenda, id: row.document.id, amount: row.payment.amount, ...(row.vat ? { vat: row.vat } : {}) }]
-        }, items: []
-      }));
-      // Markers and full read-back are the duplicate guard. The transport pack
-      // is per-attempt so a previously rejected item can be safely retried.
-      const packId = `bank-${randomBytes(12).toString('hex')}`;
-      let response: BankWriteResponse | undefined, transportError = '';
-      try { response = await this.client.writeBatch(operations, packId, target); }
-      catch (error) { transportError = (error as Error).message; }
-      const outcomes = classifyBankWriteResponse(response, packId, operations.length, transportError);
-      toWrite.forEach((row, i) => applyWriteOutcome(row, outcomes[i]!));
-      for (const o of outcomes) if (o.bankId) reportedIds.add(o.bankId);
-      const unresolved = toWrite.filter(r => r.writeOutcome !== 'created');
+      // Stage k writes the k-th movement of each VS chain (all other movements in stage 0),
+      // so a later movement is written only after the earlier ones of its chain were created
+      // and the document balance is exactly as planned. Usually there is one stage.
+      const stage = new Map<Fields, number>(), position = new Map<string, number>();
+      for (const row of toWrite) {
+        const n = row.chain ? position.get(row.chain) ?? 0 : 0;
+        stage.set(row, n); if (row.chain) position.set(row.chain, n + 1);
+      }
+      const packs: WritePack[] = [];
+      for (let k = 0; k <= Math.max(...stage.values()); k++) {
+        let batch = toWrite.filter(r => stage.get(r) === k);
+        if (k > 0) batch = await this.readyForStage(batch, toWrite.filter(r => stage.get(r)! < k), target);
+        if (!batch.length) continue;
+        const operations: Extract<WriteBatchOperation, { tool: 'create_bank_document' }>[] = batch.map(row => ({
+          tool: 'create_bank_document', requestId: `movement-${row.movement}`, header: {
+            // No numberMovement: the movement field stays blank in POHODA; row.movement lives on in the marker.
+            type: row.payment.direction, account: String(account.ids), statementPeriod: input.statementPeriod, dateStatement: input.dateStatement, datePayment: row.payment.date, symVar: row.payment.variableSymbol || '', text: row.bankText,
+            ...(row.partner ? { partnerIdentity: row.partner } : {}),
+            // The marker keeps the verified remaining before this movement, so a retry can verify a partial payment.
+            intNote: markerLine(this.marker(input, row.payment, account.id), key(row.document), row.settlement.before),
+            accountingMode: unit.accountingMode!, ...(input.currency !== 'CZK' ? { currency: input.currency } : {}), liquidations: [{ agenda: row.document.agenda, id: row.document.id, amount: row.payment.amount, ...(row.vat ? { vat: row.vat } : {}) }]
+          }, items: []
+        }));
+        // Markers and full read-back are the duplicate guard. The transport pack
+        // is per-attempt so a previously rejected item can be safely retried.
+        const packId = `bank-${randomBytes(12).toString('hex')}`;
+        let response: BankWriteResponse | undefined, transportError = '';
+        try { response = await this.client.writeBatch(operations, packId, target); }
+        catch (error) { transportError = (error as Error).message; }
+        const outcomes = classifyBankWriteResponse(response, packId, operations.length, transportError);
+        batch.forEach((row, i) => applyWriteOutcome(row, outcomes[i]!));
+        for (const o of outcomes) if (o.bankId) reportedIds.add(o.bankId);
+        packs.push({ packId, response, transportError, rows: batch });
+      }
+      const unresolved = toWrite.filter(r => r.writeOutcome && r.writeOutcome !== 'created');
       if (unresolved.length) reconciliation = await this.reconcile(unresolved, input, account, target);
-      writeSummary = summarizeWrite(packId, response, transportError, toWrite, reconciliation);
+      writeSummary = summarizeWrite(packs, toWrite.filter(r => !r.writeOutcome).length, reconciliation);
     }
     const verify = rows.filter(r => ['created', 'existing'].includes(r.status) && r.document && r.bankId);
     if (verify.length) {
       try {
         const current = await this.readDocuments(verify.map(r => r.document), target);
         const banks = await this.readBanks(verify.map(r => r.bankId), target);
+        // Per written document: the links added by this run must account for the whole
+        // balance change, and each must come from a bank record of this run. A rejected
+        // sibling is simply absent, so it never invalidates an accepted payment.
+        const consistent = new Map<string, boolean>();
+        for (const [docKey, before] of pre) {
+          const raw = current.get(docKey), state = raw && classifySettlementDocument(raw, docKey.split(':')[0], true);
+          if (state?.kind !== 'known') { consistent.set(docKey, false); continue; }
+          const ids = new Set(rows.filter(r => r.document && key(r.document) === docKey && r.bankId).map(r => Number(r.bankId)));
+          const added = newLinks(before.links, bankLinks(raw!));
+          const sum = added.reduce((s, link) => s + linkAmount(link, input.currency), 0);
+          consistent.set(docKey, added.every(link => text(link.sourceAgenda) === 'bank' && ids.has(Number(link.sourceDocument?.id))) && before.remaining - state.document.remaining === sum);
+        }
         for (const row of verify) {
           const raw = current.get(key(row.document)), bank = banks.get(row.bankId);
-          const links = asArray<Fields>(raw?.liquidations?.liquidation).filter(link => text(link.sourceAgenda) === 'bank' && Number(link.sourceDocument?.id) === row.bankId);
-          const linkAmount = links.reduce((sum, link) => sum + minor(moneyValue(input.currency === 'CZK' ? link.amount : link.foreignCurrencySource) ?? 0), 0);
-          const expectedMarker = `${this.marker(input, row.payment, account.id)}|${key(row.document)}`;
+          const links = bankLinks(raw).filter(link => text(link.sourceAgenda) === 'bank' && Number(link.sourceDocument?.id) === row.bankId);
+          const sum = links.reduce((s, link) => s + linkAmount(link, input.currency), 0), amount = minor(row.payment.amount);
           const state = raw && classifySettlementDocument(raw, row.document.agenda, true);
-          const valid = state?.kind === 'known' && state.document.currency === input.currency && state.document.remaining === 0 && links.length > 0 && linkAmount === minor(row.payment.amount) && links.every(link => text(link.date) === row.payment.date) && !!bank && this.bankFactsMatch(bank, input, row.payment, account) && text(header(bank).intNote).split(/\r?\n/).includes(expectedMarker);
+          const remaining = state?.kind === 'known' && state.document.currency === input.currency ? state.document.remaining : undefined;
+          const stored = bank ? markerLines(text(header(bank).intNote), this.marker(input, row.payment, account.id)) : [];
+          const line = stored.length === 1 && stored[0]!.docKey === key(row.document) ? stored[0]! : undefined;
+          let balanceOk = false;
+          if (remaining !== undefined && line) {
+            if (row.status === 'created') balanceOk = line.before === row.settlement.before && consistent.get(key(row.document)) === true;
+            // A retry: later payments may only lower the balance below what this movement left;
+            // a legacy marker (exact payments only) still requires a zero balance.
+            else if (line.before !== undefined) { balanceOk = line.before >= amount && remaining >= 0 && remaining <= line.before - amount; row.settlement = plan(amount, line.before); }
+            else { balanceOk = remaining === 0; row.settlement = plan(amount, amount); }
+          }
+          if (remaining !== undefined) row.documentRemaining = remaining;
+          const valid = balanceOk && links.length > 0 && sum === amount && links.every(link => text(link.date) === row.payment.date) && !!bank && this.bankFactsMatch(bank, input, row.payment, account);
           // Text, partner and the blank movement field are verified against the settled document as stored.
           const differences = valid ? storedFieldDifferences(bank!, raw!, row, convention) : [];
           if (differences.length) row.fieldDifferences = differences;
           // A record POHODA reported as failed (or found only by read-back) stays a review case even when verified.
           const settledOk = valid && !differences.length && !row.responseConflict;
           row.status = settledOk ? 'settled' : 'needs_review'; row.verified = valid; row.doNotRetry = !settledOk;
-          if (!valid) row.reason = 'Likvidace nebo uložené údaje nebyly potvrzeny; platbu znovu nezapisovat.';
+          if (!valid) row.reason = 'Likvidace, zůstatek dokladu nebo uložené údaje nebyly potvrzeny; platbu znovu nezapisovat.';
           else if (differences.length) row.reason = `Likvidace je ověřena, ale uložené údaje bankovního záznamu se liší od likvidovaného dokladu (${differences.map(d => d.field).join(', ')}); viz fieldDifferences. Záznam se znovu nezapisuje ani nepřepisuje; opravte jej v POHODA ručně.`;
           else if (row.responseConflict) row.reason = 'Bankovní záznam a likvidace jsou ověřeny čtením, ale odpověď POHODA hlásila chybu nebo chyběla; zkontrolujte importErrors, znovu nezapisovat.';
+          else if (remaining! > 0) row.reason = `Platba je zlikvidována celá; doklad ${row.document.number} zůstává otevřený, zbývá ${money(remaining!)}.`;
         }
       } catch (error) {
         for (const row of verify) { row.status = 'needs_review'; row.doNotRetry = true; row.reason = (error as Error).message; }
@@ -538,8 +625,43 @@ export class BankStatementService {
     try { annotated = await markSettledPayments(pdf, input.sourcePdfPath, output, settled.map(r => r.payment.mark)); }
     catch (error) { annotated = { error: (error as Error).message }; }
     const rejected = rows.filter(r => r.status === 'rejected').length, uncertain = rows.filter(r => r.status === 'write_uncertain').length;
-    return { ok: !rows.some(r => ['needs_review', 'write_uncertain', 'rejected'].includes(r.status)) && !annotated.error, state: 'processed', accountingUnit, account: { id: account.id, ids: account.ids }, statementNumber, bankTextConvention: convention, settled: settled.length, unmatched: rows.filter(r => r.status === 'unmatched').length, needsReview: rows.filter(r => r.status === 'needs_review').length, rejected, writeUncertain: uncertain, createdIds: [...reportedIds], rows: rows.map(publicRow), ...(writeSummary ? { write: writeSummary } : {}), ...(diagnostics ? { diagnostics } : {}), annotatedPdf: annotated,
+    return { ok: !rows.some(r => ['needs_review', 'write_uncertain', 'rejected'].includes(r.status)) && !annotated.error, state: 'processed', accountingUnit, account: { id: account.id, ids: account.ids }, statementNumber, bankTextConvention: convention, settled: settled.length, partial: settled.filter(r => r.settlement?.kind === 'partial').length, unmatched: rows.filter(r => r.status === 'unmatched').length, needsReview: rows.filter(r => r.status === 'needs_review').length, rejected, writeUncertain: uncertain, createdIds: [...reportedIds], rows: rows.map(publicRow), ...(writeSummary ? { write: writeSummary } : {}), ...(diagnostics ? { diagnostics } : {}), annotatedPdf: annotated,
       ...(writeSummary ? { message: writeMessage(writeSummary, settled.length) } : {}) };
+  }
+  /**
+   * Before writing a later movement of a VS chain: every earlier movement of the chain
+   * must have been created, and each document of the chain must show exactly the
+   * planned remaining amount. Otherwise the movement is not written (needs_review,
+   * safe to plan again once the earlier movement is resolved).
+   */
+  private async readyForStage(batch: Fields[], earlier: Fields[], target: TransportOptions): Promise<Fields[]> {
+    const skip = (row: Fields, reason: string) => Object.assign(row, { status: 'needs_review', doNotRetry: false, reason: `Nezapsáno: ${reason} Po vyřešení připravte nový náhled execute=false.` });
+    const ready: Fields[] = [], expected = new Map<string, Map<string, number>>();
+    for (const row of batch) {
+      const chain = earlier.filter(r => r.chain === row.chain), failed = chain.find(r => r.writeOutcome !== 'created');
+      if (failed) { skip(row, `předchozí pohyb ${failed.movement} se stejným VS nebyl potvrzeně zapsán (${failed.status}).`); continue; }
+      // Planned balance after the last earlier movement on each chain document, then this movement's own start.
+      const want = new Map<string, number>();
+      for (const r of chain) want.set(key(r.document), r.settlement.after);
+      want.set(key(row.document), row.settlement.before);
+      expected.set(row.movement, want); ready.push(row);
+    }
+    if (!ready.length) return [];
+    let current: Map<string, Fields>;
+    try { current = await this.readDocuments(ready.flatMap(r => [...expected.get(r.movement)!.keys()].map(k => ({ agenda: k.split(':')[0] as SettlementAgenda, id: Number(k.split(':')[1]) }))), target); }
+    catch (error) { for (const row of ready) skip(row, `kontrolní čtení dokladů před dalším pohybem se stejným VS selhalo: ${(error as Error).message}`); return []; }
+    return ready.filter(row => {
+      for (const [docKey, amount] of expected.get(row.movement)!) {
+        const raw = current.get(docKey), state = raw && classifySettlementDocument(raw, docKey.split(':')[0], true);
+        const now = state?.kind === 'known' ? state.document.remaining : undefined;
+        if (now !== amount) { skip(row, `zůstatek dokladu ${docKey} je ${now === undefined ? 'neověřený' : money(now)}, plán po předchozích pohybech se stejným VS počítal s ${money(amount)}.`); return false; }
+        const original = docKey === key(row.document) ? row.document : earlier.find(r => r.document && key(r.document) === docKey)?.document;
+        if (state?.kind !== 'known' || !original || state.document.currency !== original.currency || state.document.symbol !== original.symbol || state.document.date !== original.date || isCancelled(header(raw!))) {
+          skip(row, `měna, VS, datum nebo stav dokladu ${docKey} se od náhledu změnily.`); return false;
+        }
+      }
+      return true;
+    });
   }
   /** One fresh listAccountingUnit read per run; a missing, ambiguous or unknown type never defaults to double-entry. */
   private async accountingUnit(target: TransportOptions): Promise<{ unitType: string; accountingMode?: AccountingMode | undefined; problem?: string }> {
@@ -569,8 +691,8 @@ export class BankStatementService {
     }
     let found = 0;
     for (const row of rows) {
-      const expected = `${this.marker(input, row.payment, account.id)}|${key(row.document)}`;
-      const hits = banks.filter(raw => { const h = header(raw); return (Number(h.account?.id) === Number(account.id) || text(h.account?.ids) === text(account.ids)) && text(h.intNote).split(/\r?\n/).includes(expected); });
+      const marker = this.marker(input, row.payment, account.id), docKey = key(row.document);
+      const hits = banks.filter(raw => { const h = header(raw); return (Number(h.account?.id) === Number(account.id) || text(h.account?.ids) === text(account.ids)) && markerLines(text(h.intNote), marker).some(line => line.docKey === docKey); });
       row.reconciliation = { performed: true, bankRecordFound: hits.length > 0, ...(hits.length ? { bankIds: hits.map(raw => Number(header(raw).id)) } : {}) };
       if (!hits.length) {
         if (row.status === 'rejected') row.reason += ' Kontrolní čtení potvrdilo, že bankovní záznam s touto značkou neexistuje; likvidace tímto pohybem neproběhla.';
@@ -661,6 +783,38 @@ function movementCompatible(h: Fields, payment: StatementPayment): boolean {
   return stored === '' || (/^\d+$/.test(stored) && Number(stored) === payment.movement);
 }
 /**
+ * Daňová evidence needs the liquidation split by VAT rate. Only a payment of the whole
+ * remaining source total has a proven split; a partial payment stays needs_review
+ * (POHODA allocates VAT first in DE; the XML split is not verified yet).
+ */
+function singleEntrySplit(raw: Fields, row: Fields): ReturnType<typeof sourceVatBuckets> {
+  if (row.settlement?.kind === 'partial') return { problem: 'Částečná úhrada v daňové evidenci: rozdělení úhrady na základ a DPH podle sazeb zatím není ověřeno, nedopočítává se. Nezapisuje se; zlikvidujte ručně nebo počkejte na ověřený postup.' };
+  return sourceVatBuckets(raw, row.payment.amount);
+}
+const bankLinks = (raw: Fields | undefined): Fields[] => asArray<Fields>(raw?.liquidations?.liquidation).filter(link => link && typeof link === 'object');
+const linkAmount = (link: Fields, currency: string) => minor(moneyValue(currency === 'CZK' ? link.amount : link.foreignCurrencySource) ?? 0);
+const linkId = (link: Fields) => JSON.stringify([text(link.sourceAgenda), text(link.sourceDocument?.id), text(link.date), text(moneyValue(link.amount)), text(moneyValue(link.foreignCurrencySource))]);
+/** Links present after the write that were not there before (multiset difference). */
+function newLinks(before: Fields[], after: Fields[]): Fields[] {
+  const count = new Map<string, number>();
+  for (const link of before) count.set(linkId(link), (count.get(linkId(link)) ?? 0) + 1);
+  return after.filter(link => { const n = count.get(linkId(link)) ?? 0; if (n) { count.set(linkId(link), n - 1); return false; } return true; });
+}
+/**
+ * Marker line in bnk:intNote: `<MCP-BANK marker>|<agenda>:<id>|before=<remaining>`.
+ * before is the verified remaining amount immediately before this movement. Lines
+ * written before partial settlement (no before) are exact full payments.
+ */
+function markerLine(marker: string, docKey: string, before: number): string { return `${marker}|${docKey}|before=${money(before)}`; }
+type MarkerLine = { docKey: string; before?: number | undefined; invalid?: boolean };
+function markerLines(intNote: string, marker: string): MarkerLine[] {
+  return intNote.split(/\r?\n/).filter(line => line.startsWith(`${marker}|`)).map(line => {
+    const rest = line.slice(marker.length + 1), m = /^([A-Za-z]+:\d+)(?:\|before=(\d+\.\d{2}))?$/.exec(rest);
+    if (!m) return { docKey: rest, invalid: true };
+    return { docKey: m[1]!, before: m[2] === undefined ? undefined : minor(m[2]) };
+  });
+}
+/**
  * Bank text and partner of a matched row, from the settled document only:
  * "<POHODA generated text>, <document purpose>" and its partnerIdentity (ID + inline).
  * Returns false (row moved to needs_review) when the text cannot be composed.
@@ -701,6 +855,7 @@ function storedFieldDifferences(bank: Fields, doc: Fields, row: Fields, conventi
 function publicRow(row: Fields): Fields {
   const partner = row.partner ? { ...(row.partner.id ? { id: row.partner.id } : {}), ...(row.partner.address?.company ? { company: row.partner.address.company } : {}) } : undefined;
   return { movement: row.movement, status: row.status, reason: row.reason, bankId: row.bankId, ...(row.bankIds ? { bankIds: row.bankIds } : {}), verified: row.verified, doNotRetry: row.doNotRetry, document: row.document ? { id: row.document.id, agenda: row.document.agenda, number: row.document.number } : undefined, ...(row.blockedBy ? { blockedBy: row.blockedBy } : {}),
+    ...(row.settlement ? { settlement: { kind: row.settlement.kind, amount: money(row.settlement.amount), remainingBefore: money(row.settlement.before), remainingAfter: money(row.settlement.after), ...(row.documentRemaining !== undefined ? { documentRemaining: money(row.documentRemaining) } : {}) } } : {}),
     ...(row.dateMatch ? { dateMatch: row.dateMatch } : {}), ...(row.undatedDocuments ? { undatedDocuments: row.undatedDocuments } : {}),
     ...(row.bankText ? { bankText: row.bankText, ...(row.textTruncated ? { textTruncated: true } : {}), partner: partner ?? null } : {}),
     ...(row.fieldDifferences ? { fieldDifferences: row.fieldDifferences } : {}), ...(row.warnings?.length ? { warnings: row.warnings } : {}),
@@ -768,24 +923,31 @@ function applyWriteOutcome(row: Fields, o: BankWriteOutcome): void {
 }
 const fieldOf = (xpath: string) => xpath.replace(/\[\d+\]/g, '').replace(/^\/dat:dataPack\/dat:dataPackItem\//, '');
 const MAX_CAUSES = 10, MAX_CAUSE_MOVEMENTS = 20;
-function summarizeWrite(packId: string, response: BankWriteResponse | undefined, transportError: string, rows: Fields[], reconciliation: Fields | undefined): Fields {
-  const causes = new Map<string, Fields>();
+type WritePack = { packId: string; response: BankWriteResponse | undefined; transportError: string; rows: Fields[] };
+function packInfo(p: WritePack): Fields {
+  const transport = p.response?.transport as Fields | undefined;
+  return { dataPackId: p.packId, responseState: p.response?.state ?? 'none', ...(p.response?.programVersion ? { programVersion: p.response.programVersion } : {}), ...(transport?.jobId ? { jobId: transport.jobId } : {}), ...(p.transportError ? { transportError: clip(p.transportError, 600) } : {}),
+    ...(transport?.responseOutcome ? { responseOutcome: transport.responseOutcome } : {}), ...(typeof transport?.jobRetained === 'boolean' ? { jobRetained: transport.jobRetained, ...(transport.jobRetained && transport.jobDir ? { jobDirectory: transport.jobDir } : {}) } : {}) };
+}
+/** One pack keeps the flat shape; later VS-chain stages are listed in stages. notWritten: planned rows held back. */
+function summarizeWrite(packs: WritePack[], notWritten: number, reconciliation: Fields | undefined): Fields {
+  const rows = packs.flatMap(p => p.rows), causes = new Map<string, Fields>();
   for (const row of rows) for (const e of (row.importErrors || []) as ImportMessage[]) {
     // Group by errno, field and note without document numbers so 34 equal rejections read as one cause.
     const field = e.xpath ? fieldOf(e.xpath) : undefined, k = `${e.errno ?? ''}|${field ?? ''}|${e.note.replace(/\d{5,}/g, '#')}`;
     const c = causes.get(k) || { errno: e.errno, note: e.note, ...(field ? { field } : {}), count: 0, movements: [] as number[] };
     c.count++; if (c.movements.length < MAX_CAUSE_MOVEMENTS) c.movements.push(row.movement); causes.set(k, c);
   }
-  const by = (o: string) => rows.filter(r => r.writeOutcome === o).length, transport = response?.transport as Fields | undefined;
+  const by = (o: string) => rows.filter(r => r.writeOutcome === o).length;
   const list = [...causes.values()].sort((a, b) => b.count - a.count);
-  return { dataPackId: packId, responseState: response?.state ?? 'none', ...(response?.programVersion ? { programVersion: response.programVersion } : {}), ...(transport?.jobId ? { jobId: transport.jobId } : {}), ...(transportError ? { transportError: clip(transportError, 600) } : {}),
-    ...(transport?.responseOutcome ? { responseOutcome: transport.responseOutcome } : {}), ...(typeof transport?.jobRetained === 'boolean' ? { jobRetained: transport.jobRetained, ...(transport.jobRetained && transport.jobDir ? { jobDirectory: transport.jobDir } : {}) } : {}),
-    attempted: rows.length, created: by('created'), rejected: by('rejected'), uncertain: by('missing'), conflicting: by('conflict'), causes: list.slice(0, MAX_CAUSES), causesTruncated: list.length > MAX_CAUSES, ...(reconciliation ? { reconciliation } : {}) };
+  return { ...(packs.length === 1 ? packInfo(packs[0]!) : { stages: packs.map(p => ({ ...packInfo(p), movements: p.rows.map(r => r.movement) })) }),
+    attempted: rows.length, created: by('created'), rejected: by('rejected'), uncertain: by('missing'), conflicting: by('conflict'), ...(notWritten ? { notWritten } : {}), causes: list.slice(0, MAX_CAUSES), causesTruncated: list.length > MAX_CAUSES, ...(reconciliation ? { reconciliation } : {}) };
 }
 function writeMessage(w: Fields, settled: number): string {
   const parts = [`Zápis: ${w.attempted} pokusů, ověřeně zlikvidováno ${settled}.`];
-  if (w.rejected) parts.push(`POHODA odmítla ${w.rejected} pohybů (příčiny v write.causes a rows[].write.importErrors); výsledek kontrolního čtení je v reconciliation. Zůstatek dokladu rovný platbě znamená neuhrazený doklad, ne provedenou likvidaci.`);
+  if (w.rejected) parts.push(`POHODA odmítla ${w.rejected} pohybů (příčiny v write.causes a rows[].write.importErrors); výsledek kontrolního čtení je v reconciliation. Kladný zůstatek je dosud neuhrazená část dokladu; provedenou úhradu potvrzuje likvidační vazba a odpovídající snížení zůstatku.`);
   if (w.uncertain || w.conflicting) parts.push(`${w.uncertain + w.conflicting} pohybů nemá prokázaný výsledek; viz reconciliation. Znovu nezapisovat jiným nástrojem; nový náhled execute=false značky znovu prohledá.`);
+  if (w.notWritten) parts.push(`${w.notWritten} dalších pohybů se stejným VS se nezapsalo, protože předchozí pohyb nebyl potvrzeně zapsán nebo zůstatek dokladu neodpovídal plánu; po vyřešení připravte nový náhled.`);
   parts.push('Příčinu odmítnutí uveďte přesně podle chybové zprávy POHODA; nedomýšlejte jinou.');
   return parts.join(' ');
 }
