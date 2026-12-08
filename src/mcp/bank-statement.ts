@@ -5,7 +5,8 @@ import type { PohodaClient, WriteBatchOperation } from '../pohoda/client.js';
 import type { TransportOptions } from '../pohoda/transport.js';
 import { toMinorUnits, moneyValue, sumHomeCurrency, sumHomeCurrencyMinor, homeSummaryFields } from '../pohoda/money.js';
 import { SETTLEMENT_AGENDAS, composeLiquidationText, documentPurpose, findLiveAccountingUnit, followsLiquidationText, learnLiquidationConvention, partnerDifferences, partnerIdentityOf, sourceVatBuckets, statementMonthNumber, validateBankHeaderText, type AccountingMode, type LiquidationTextConvention, type SettlementAgenda } from '../pohoda/bank-settlement.js';
-import { recordsIn, scanExpenseAgendas } from './expense-import.js';
+import { recordsIn, retryMarkersIn, scanExpenseAgendas } from './expense-import.js';
+import { SOURCE_NOTE_PREFIX } from '../pohoda/expense-policy.js';
 import { loadStatementPdf, markSettledPayments, type StatementMark } from './bank-statement-pdf.js';
 
 type Fields = Record<string, any>;
@@ -188,7 +189,63 @@ export function settlementDocument(raw: Fields, withLinks = false): SettlementDo
   const issue = c.kind === 'unknown' ? c.unknown.issue : c.issue;
   throw new Error(`${issue.agenda || 'invoice'} #${issue.id ?? '?'} ${issue.number}: ${issue.field}: ${issue.problem}`);
 }
-type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | 'needs_review'; reason: string; document?: SettlementDocument; blockedBy?: DocumentRef[] };
+/**
+ * Date used to separate repeated exact amounts. Deterministic source priority:
+ * - paymentType creditcard (purchase date): the importer's "Zdroj:" source-fact line
+ *   (written whenever dates were shifted to the VAT period) -> its "uhrazeno" (card
+ *   payment) date, else its "vystaveno" (receipt issue) date. Without that line, only a
+ *   document carrying the importer's MCP-ID marker proves inv:date was not shifted
+ *   (cardImportedIssue). A manual/foreign card document's inv:date, its dateTax,
+ *   dateAccounting and dateDue are never treated as the purchase date.
+ * - paymentType draft (bank transfer): inv:dateDue, which the importer never shifts.
+ * Any other, missing or unreadable method/date yields a problem: no date-based selection.
+ */
+export type DateMatchBasis = 'cardSourcePayment' | 'cardSourceIssue' | 'cardImportedIssue' | 'transferDue';
+export type MatchingDate =
+  | { method: 'creditcard' | 'draft'; basis: DateMatchBasis; date: string }
+  | { method: string; problem: string };
+/** Compact plan evidence: which document date was used and payment date minus that date in calendar days. */
+export type DateMatch = { basis: DateMatchBasis; date: string; days: number };
+export const DATE_MATCH_WINDOW_DAYS = 5;
+
+export function documentMatchingDate(raw: Fields): MatchingDate {
+  const h = header(raw), stored = h.paymentType;
+  const method = stored && typeof stored === 'object' ? text(stored.paymentType) : '';
+  if (method === 'draft') {
+    const due = text(h.dateDue);
+    return validDate(due) ? { method, basis: 'transferDue', date: due } : { method, problem: 'Doklad placený převodem nemá platné datum splatnosti.' };
+  }
+  if (method !== 'creditcard') return { method, problem: method ? `Forma úhrady ${method} není karta ani převod.` : 'POHODA neexportovala formu úhrady (typ:paymentType).' };
+  const note = text(h.intNote).replace(/&#(?:x0*[ad]|0*1[03]);/gi, '\n');
+  const sources = note.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith(`${SOURCE_NOTE_PREFIX} `));
+  if (sources.length > 1) return { method, problem: 'Interní poznámka obsahuje více zdrojových řádků; datum nákupu nelze určit.' };
+  if (sources.length === 1) {
+    for (const [label, basis] of [['uhrazeno', 'cardSourcePayment'], ['vystaveno', 'cardSourceIssue']] as const) {
+      const values = [...sources[0]!.matchAll(new RegExp(`(?:^${SOURCE_NOTE_PREFIX} |; )${label} ([^;]*)`, 'g'))].map(m => m[1]!.trim());
+      if (values.length > 1) return { method, problem: `Zdrojová poznámka obsahuje více dat '${label}'.` };
+      if (values.length) return validDate(values[0]!) ? { method, basis, date: values[0]! } : { method, problem: `Zdrojová poznámka má neplatné datum '${label}'.` };
+    }
+    return { method, problem: 'Zdrojová poznámka neobsahuje datum nákupu.' };
+  }
+  // The importer always writes the source line when it shifts dates, so an imported
+  // document without it kept the source issue date in inv:date.
+  if (retryMarkersIn(h.intNote).some(marker => marker.startsWith('MCP-ID:pohoda-mcp-expenses|'))) {
+    const date = text(h.date);
+    return validDate(date) ? { method, basis: 'cardImportedIssue', date } : { method, problem: 'Doklad nemá platné datum.' };
+  }
+  return { method, problem: 'Doklad placený kartou nemá zdrojová data importu; datum dokladu může být posunuté, datum nákupu nelze prokázat.' };
+}
+const dayNumber = (iso: string) => Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10))) / 86_400_000;
+/** First index whose value is >= target in an ascending array. */
+function lowerBound(values: number[], target: number): number {
+  let lo = 0, hi = values.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (values[mid]! < target) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+const inWindow = (sorted: number[], day: number) => lowerBound(sorted, day + DATE_MATCH_WINDOW_DAYS + 1) - lowerBound(sorted, day - DATE_MATCH_WINDOW_DAYS);
+const MAX_UNDATED_REFS = 10;
+
+type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | 'needs_review'; reason: string; document?: SettlementDocument; blockedBy?: DocumentRef[]; dateMatch?: DateMatch; undatedDocuments?: DocumentRef[] };
 /**
  * Unknown documents never match, but they block every payment they could
  * compete for: the same direction/currency and VS, or (for amount-only rows)
@@ -196,6 +253,7 @@ type MatchRow = { payment: StatementPayment; status: 'matched' | 'unmatched' | '
  */
 export function matchStatementPayments(payments: StatementPayment[], currency: string, documents: SettlementDocument[], unknown: UnknownDocument[] = []): MatchRow[] {
   const reserved = new Set<string>();
+  const referencedByVS = new Set<string>();
   const eligible = documents.filter(d => d.remaining > 0 && !isCancelled(header(d.raw)));
   const blockers = unknown.filter(u => u.currency === currency);
   const byVS = new Map<string, SettlementDocument[]>(), byAmount = new Map<string, SettlementDocument[]>();
@@ -216,13 +274,16 @@ export function matchStatementPayments(payments: StatementPayment[], currency: s
     const amount = minor(payment.amount), symbol = normalizeSymbol(payment.variableSymbol);
     if (amount <= 0 || !['expense', 'receipt'].includes(payment.direction)) throw new Error('Invalid statement payment.');
     const row: MatchRow = { payment, status: 'unmatched', reason: '' }; rows.push(row);
+    const vsList = symbol ? byVS.get(`${payment.direction}|${currency}|${symbol}`) : undefined;
+    // Even an amount mismatch or unknown balance does not free the referenced
+    // documents for another movement's amount-only match. Pass 2 runs after all VS.
+    for (const document of vsList ?? []) referencedByVS.add(key(document));
     const unknownVS = symbol ? blockers.filter(u => directionOf(u) === payment.direction && u.symbol === symbol) : [];
     if (unknownVS.length) {
       row.status = 'needs_review'; row.blockedBy = unknownVS.map(ref);
       row.reason = 'Stejný VS má doklad s neověřeným stavem likvidace; nelze určit nejstarší neuhrazený doklad. Nezapisuje se.';
       continue;
     }
-    const vsList = symbol ? byVS.get(`${payment.direction}|${currency}|${symbol}`) : undefined;
     if (vsList) {
       const open = vsList.filter(d => !reserved.has(key(d)));
       // Never jump over an older unpaid document sharing this variable symbol.
@@ -234,20 +295,60 @@ export function matchStatementPayments(payments: StatementPayment[], currency: s
     fallback.set(amountKey, [...(fallback.get(amountKey) || []), row]);
   }
   // Pass 2: a unique exact amount, only when exactly one movement and one
-  // remaining document share it; otherwise the pairing is ambiguous.
+  // remaining document share it; otherwise the pairing is ambiguous and only the
+  // date pass below may resolve it.
+  const dates = new Map<string, MatchingDate>();
+  const dateOf = (d: SettlementDocument) => { let m = dates.get(key(d)); if (!m) { m = documentMatchingDate(d.raw); dates.set(key(d), m); } return m; };
   for (const [amountKey, list] of fallback) {
     const sameAmount = (byAmount.get(amountKey) || []).filter(d => !reserved.has(key(d)));
     const { direction, amount } = { direction: list[0]!.payment.direction, amount: minor(list[0]!.payment.amount) };
     const competing = blockers.filter(u => directionOf(u) === direction && (u.remaining === undefined || u.remaining === amount));
-    for (const row of list) {
-      if (competing.length) {
+    if (competing.length) {
+      for (const row of list) {
         row.status = 'needs_review'; row.blockedBy = competing.map(ref);
         row.reason = 'Částku může mít i doklad s neověřeným stavem likvidace; párování podle částky nelze prokázat. Nezapisuje se.';
-      } else if (sameAmount.length === 1 && list.length === 1) { row.status = 'matched'; row.reason = 'amount'; row.document = sameAmount[0]!; reserved.add(key(sameAmount[0]!)); }
-      else row.reason = sameAmount.length > 1 ? 'Částka odpovídá více dokladům.' : sameAmount.length ? 'Stejnou částku má více pohybů výpisu.' : 'Nenalezena odpovídající položka k likvidaci.';
-    }
+      }
+    } else if (!sameAmount.length) for (const row of list) row.reason = 'Nenalezena odpovídající položka k likvidaci.';
+    else if (sameAmount.length === 1 && list.length === 1) {
+      const row = list[0]!;
+      if (referencedByVS.has(key(sameAmount[0]!))) row.reason = 'Na doklad odkazuje VS jiného pohybu výpisu; nelze jej převzít pouze podle částky.';
+      else { row.status = 'matched'; row.reason = 'amount'; row.document = sameAmount[0]!; reserved.add(key(sameAmount[0]!)); }
+    } else matchByDate(list, sameAmount, dateOf, referencedByVS, reserved);
   }
   return rows;
+}
+/**
+ * Pass 3 for one ambiguous exact-amount group (same direction, currency and remaining
+ * amount). A movement takes a document only when the document is the movement's
+ * single candidate within +/-5 calendar days and the movement is the document's
+ * single candidate. Documents referenced by a VS compete but are never taken. One
+ * candidate without a provable date blocks the whole group: it could be the payee.
+ */
+function matchByDate(list: MatchRow[], candidates: SettlementDocument[], dateOf: (d: SettlementDocument) => MatchingDate, referencedByVS: Set<string>, reserved: Set<string>): void {
+  const plural = candidates.length > 1 ? 'Částka odpovídá více dokladům' : 'Stejnou částku má více pohybů výpisu';
+  const undated = candidates.filter(d => 'problem' in dateOf(d));
+  if (undated.length) {
+    for (const row of list) {
+      row.reason = `${plural}; u kandidátních dokladů (${undated.length}) nelze prokázat datum nákupu kartou ani splatnost převodu, výběr podle data se neprovádí.`;
+      row.undatedDocuments = undated.slice(0, MAX_UNDATED_REFS).map(ref);
+    }
+    return;
+  }
+  const dated = candidates.map(document => {
+    const m = dateOf(document) as Extract<MatchingDate, { date: string }>;
+    return { document, basis: m.basis, date: m.date, day: dayNumber(m.date) };
+  }).sort((a, b) => a.day - b.day);
+  const docDays = dated.map(d => d.day), paymentDays = list.map(r => dayNumber(r.payment.date)).sort((a, b) => a - b);
+  for (const row of list) {
+    const day = dayNumber(row.payment.date), first = lowerBound(docDays, day - DATE_MATCH_WINDOW_DAYS), count = inWindow(docDays, day);
+    if (count === 0) { row.reason = `${plural}; žádný doklad nemá datum v rozmezí ±${DATE_MATCH_WINDOW_DAYS} dní od platby.`; continue; }
+    if (count > 1) { row.reason = `${plural}; počet dokladů v rozmezí ±${DATE_MATCH_WINDOW_DAYS} dní od platby: ${count}.`; continue; }
+    const pick = dated[first]!;
+    if (inWindow(paymentDays, pick.day) > 1) { row.reason = `${plural}; doklad ${pick.document.number} je v rozmezí ±${DATE_MATCH_WINDOW_DAYS} dní od více pohybů výpisu.`; continue; }
+    if (referencedByVS.has(key(pick.document))) { row.reason = 'Na doklad odkazuje VS jiného pohybu výpisu; nelze jej převzít podle částky a data.'; continue; }
+    Object.assign(row, { status: 'matched', reason: 'amountDate', document: pick.document, dateMatch: { basis: pick.basis, date: pick.date, days: day - pick.day } });
+    reserved.add(key(pick.document));
+  }
 }
 
 export class BankStatementService {
@@ -368,6 +469,11 @@ export class BankStatementService {
         if (!current || current.remaining !== minor(row.payment.amount) || current.currency !== row.document.currency || current.symbol !== row.document.symbol || current.date !== row.document.date || isCancelled(header(raw!))) {
           const detail = !raw ? 'doklad nebyl nalezen' : state?.kind === 'unknown' ? state.unknown.issue.problem : state?.kind === 'ignored' ? state.issue.problem : 'změnil se zůstatek, měna, VS, datum nebo storno';
           throw new Error(`An invoice changed; re-run matching. Nothing was written. (${row.document.agenda} #${row.document.id} ${row.document.number}: ${detail})`);
+        }
+        if (row.dateMatch) {
+          // The date pass chose this document by its card/transfer method and date: both must still hold.
+          const now = documentMatchingDate(raw!);
+          if ('problem' in now || now.basis !== row.dateMatch.basis || now.date !== row.dateMatch.date) throw new Error(`An invoice changed; re-run matching. Nothing was written. (${row.document.agenda} #${row.document.id} ${row.document.number}: změnila se forma úhrady nebo datum použité k párování${'problem' in now ? `: ${now.problem}` : ''})`);
         }
         if (unit.accountingMode === 'singleEntry') {
           const split = sourceVatBuckets(raw!, row.payment.amount);
@@ -595,6 +701,7 @@ function storedFieldDifferences(bank: Fields, doc: Fields, row: Fields, conventi
 function publicRow(row: Fields): Fields {
   const partner = row.partner ? { ...(row.partner.id ? { id: row.partner.id } : {}), ...(row.partner.address?.company ? { company: row.partner.address.company } : {}) } : undefined;
   return { movement: row.movement, status: row.status, reason: row.reason, bankId: row.bankId, ...(row.bankIds ? { bankIds: row.bankIds } : {}), verified: row.verified, doNotRetry: row.doNotRetry, document: row.document ? { id: row.document.id, agenda: row.document.agenda, number: row.document.number } : undefined, ...(row.blockedBy ? { blockedBy: row.blockedBy } : {}),
+    ...(row.dateMatch ? { dateMatch: row.dateMatch } : {}), ...(row.undatedDocuments ? { undatedDocuments: row.undatedDocuments } : {}),
     ...(row.bankText ? { bankText: row.bankText, ...(row.textTruncated ? { textTruncated: true } : {}), partner: partner ?? null } : {}),
     ...(row.fieldDifferences ? { fieldDifferences: row.fieldDifferences } : {}), ...(row.warnings?.length ? { warnings: row.warnings } : {}),
     ...(row.writeOutcome ? { write: { outcome: row.writeOutcome, responseItemId: row.responseItemId, itemState: row.itemState, documentState: row.documentState, ...(row.importErrors?.length ? { importErrors: row.importErrors } : {}), ...(row.importWarnings?.length ? { importWarnings: row.importWarnings } : {}), ...(row.reconciliation ? { reconciliation: row.reconciliation } : {}) } } : {}) };

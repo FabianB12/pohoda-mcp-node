@@ -79,6 +79,9 @@ describe("Canonical MCP operator guide", () => {
       expect(guide.defaultExpenseWorkflow.retry).toContain("fresh explicit import instruction");
       expect(guide.defaultExpenseWorkflow.retry).toContain("uncertain write must be reconciled");
       expect(guide.bankStatements.workflow).toContain("extract_pdf_text");
+      expect(guide.bankStatements.matching).toContain("+/-5 calendar days inclusive");
+      expect(guide.bankStatements.matching).toContain("Never choose the nearest");
+      expect(guide.bankStatements.matchingDates).toContain("undatedDocuments");
       expect(guide.scannedDocuments.textExtraction).toContain("pdftotext installation is not required");
       expect(tools.tools.find(tool => tool.name === "extract_pdf_text")?.annotations?.readOnlyHint).toBe(true);
       expect(guide.bankStatements.workflow).toContain("Always call process_bank_statement with execute=false first");
@@ -96,6 +99,7 @@ describe("Canonical MCP operator guide", () => {
       const bank = tools.tools.find((tool) => tool.name === "process_bank_statement")!;
       expect(bank.description).toContain("Always call execute=false first");
       expect(bank.description).toContain("not the expense XLSX workflow");
+      expect(bank.description).toContain("+/-5 calendar days");
       expect(bank.description).toContain("never bypass it with raw XML");
       expect((bank.inputSchema.properties as Record<string, { description?: string; default?: unknown }>).execute).toMatchObject({ default: false, description: expect.stringContaining("call this first") });
       expect(tools.tools.find((tool) => tool.name === "raw_xml_batch")?.description).toContain("never a way around a rejected or unapproved write");

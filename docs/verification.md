@@ -340,3 +340,27 @@ are skipped on this Mac, where neither Windows PowerShell nor pwsh is installed.
 The exact cause of the client's `Transport closed` remains unproven without the
 host stderr log and retained job files. The lock-loss crash is a reproduced code
 defect, not a confirmed diagnosis of that incident.
+
+### Bank matching by exact amount and date
+
+For repeated exact amounts without a matching VS, the matcher now uses a fixed
+inclusive window of ±5 calendar days. Card documents use their source purchase
+date (recorded payment date, otherwise source issue date); transfers use `dateDue`.
+The legacy globally unique amount match is unchanged. Both sides must have one
+candidate in the date window; nearest-date guesses, partial amounts and competing
+VS claims are not accepted. Missing date or balance evidence keeps the affected
+group unresolved. The plan exposes `dateMatch` or `undatedDocuments`.
+
+The card source date comes from the generated `Zdroj:` line. For records with this
+importer's default MCP-ID marker and no source line, the stored issue date follows
+the importer's unshifted-date convention. A manually removed source line cannot
+be detected; original purchase dates should remain in the internal note. Manual
+or other-importer card records without this evidence do not get a date-based
+match. The transfer due date may be the source issue date when no due date was
+printed, following the expense import convention.
+
+Offline tests cover parsed invoice XML, late cards, all date-source priorities,
+±5/±6-day boundaries, month/year/leap transitions, two-sided ambiguity, unknown
+states, protected VS, a 1000-payment batch and changed date/method before writing.
+These tests use synthetic POHODA responses. No client statement/export was
+provided, and the new date rule has not been run against live POHODA.

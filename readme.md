@@ -295,7 +295,11 @@ amount, direction, variable symbol and margin position for a check mark.
   no default or counterparty account is substituted.
 - Matching tries the variable symbol first, oldest unpaid document first. If that
   document's remaining amount differs, nothing is done. With no matching symbol,
-  an exact amount is accepted only when there is one eligible same-currency match.
+  a globally unique exact amount still matches. Repeated exact amounts can be
+  separated by the card purchase date or transfer due date within ±5 calendar days:
+  both the payment and document must have exactly one candidate. There is no
+  nearest-date tie-breaker. Missing date evidence leaves ambiguous rows unmatched;
+  a document referenced by another payment's VS cannot be taken by an amount match.
 - Statement numbers are `001`–`012` from the statement month. Original transaction
   numbers and payment dates are retained.
 - Completion requires both zero invoice balance and its link to the new bank record.

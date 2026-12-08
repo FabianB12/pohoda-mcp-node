@@ -122,6 +122,20 @@ describe('Bank account and exact matching policy',()=>{
     const rows=matchStatementPayments([payment(1,{variableSymbol:''}),payment(2,{variableSymbol:'123'})],'CZK',[settlementDocument(invoice())]);
     expect(rows.map(r=>[r.status,r.document?.id])).toEqual([['unmatched',undefined],['matched',1]]);
   });
+  it('does not give a VS-referenced invoice to another amount-only movement when the VS payment differs',()=>{
+    for(const reverse of [false,true]) {
+      const payments=[payment(1,{amount:99}),payment(2,{variableSymbol:''})];
+      if(reverse) payments.reverse();
+      const rows=matchStatementPayments(payments,'CZK',[settlementDocument(invoice())]);
+      expect(rows.every(row=>row.status==='unmatched'&&!row.document)).toBe(true);
+      expect(rows.find(row=>!row.payment.variableSymbol)?.reason).toContain('VS jiného pohybu');
+    }
+  });
+  it('protects all documents sharing a referenced VS without blocking unrelated exact matches',()=>{
+    const docs=[settlementDocument(invoice(1,200)),settlementDocument(invoice(2,100,{date:'2026-10-02'})),settlementDocument(invoice(3,300,{symVar:'999'}))];
+    const rows=matchStatementPayments([payment(),payment(2,{variableSymbol:''}),payment(3,{variableSymbol:'',amount:300})],'CZK',docs);
+    expect(rows.map(row=>[row.status,row.document?.id])).toEqual([['unmatched',undefined],['unmatched',undefined],['matched',3]]);
+  });
   it('leaves same-amount rows competing for one document untouched',()=>{
     const rows=matchStatementPayments([payment(1,{variableSymbol:''}),payment(2,{variableSymbol:'555'})],'CZK',[settlementDocument(invoice())]);
     expect(rows.map(r=>r.status)).toEqual(['unmatched','unmatched']);expect(rows[0]!.reason).toMatch(/více pohybů/);
@@ -291,6 +305,44 @@ describe('Bank statement processing and verification',()=>{
     const result=await run(client,input({statementPeriod:'2026-12',dateStatement:'2026-12-31',payments:[payment(9,{direction:'receipt',variableSymbol:'77',amount:'60.50',date:'2026-12-03'})]}));
     expect(result).toMatchObject({ok:true,settled:1,statementNumber:'012'});
     expect(client.writes[0]!.operations[0].header).toMatchObject({type:'receipt',statementPeriod:'2026-12',datePayment:'2026-12-03',text:'Úhrada FV c. FP5, telefon.služby 5-6/2026',liquidations:[{agenda:'issuedInvoice',id:5,amount:'60.50'}]});
+  });
+  const byDue=(id:number,dateDue:string,extras:Fields={})=>invoice(id,100,{symVar:'',paymentType:{ids:'Příkazem',paymentType:'draft'},dateDue,...extras});
+  it('previews the date basis of a repeated amount and settles the selected document',async()=>{
+    const client=new Client();client.invoices=[byDue(1,'2026-10-14'),byDue(2,'2026-06-14')];
+    const args=input({payments:[payment(1,{variableSymbol:''})]});
+    const preview=await run(client,{...args,execute:false});
+    expect(preview.rows[0]).toMatchObject({status:'matched',reason:'amountDate',document:{id:1},dateMatch:{basis:'transferDue',date:'2026-10-14',days:1}});
+    const result=await run(client,args);
+    expect(result).toMatchObject({ok:true,settled:1});expect(result.rows[0]).toMatchObject({status:'settled',dateMatch:{basis:'transferDue',days:1}});
+    expect(client.writes[0]!.operations.map((o:Fields)=>o.header.liquidations[0].id)).toEqual([1]);
+  });
+  it('stops before writing when the matching date or payment method changed after the preview',async()=>{
+    const changes:[string,(r:Fields)=>void][]=[
+      ['due date moved within the window',r=>{r.invoiceHeader.dateDue='2026-10-16';}],
+      ['due date removed',r=>{delete r.invoiceHeader.dateDue;}],
+      ['method changed to card without provenance',r=>{r.invoiceHeader.paymentType={paymentType:'creditcard'};}],
+      ['method no longer exported',r=>{delete r.invoiceHeader.paymentType;}]
+    ];
+    for(const [,change] of changes){
+      const client=new Client();client.invoices=[byDue(1,'2026-10-14'),byDue(2,'2026-06-14')];
+      client.onList=requests=>{if(requests.some(r=>r.filter?.id)&&!client.writes.length)change(client.invoices[0]!);};
+      await expect(run(client,input({payments:[payment(1,{variableSymbol:''})]}))).rejects.toThrow(/invoice changed.*forma úhrady nebo datum/);
+      expect(client.writes).toHaveLength(0);
+    }
+    // A card purchase date read from the source line is revalidated the same way.
+    const client=new Client();
+    client.invoices=[1,2].map(id=>invoice(id,100,{invoiceType:'commitment',symVar:'',paymentType:{paymentType:'creditcard'},date:'2026-10-01',intNote:`MCP-ID:pohoda-mcp-expenses|r${id}\nZdroj: vystaveno ${id===1?'2026-09-28':'2026-07-01'}`}));
+    client.onList=requests=>{if(requests.some(r=>r.filter?.id)&&!client.writes.length)client.invoices[0]!.invoiceHeader.intNote='MCP-ID:pohoda-mcp-expenses|r1\nZdroj: vystaveno 2026-09-29';};
+    await expect(run(client,input({statementPeriod:'2026-09',dateStatement:'2026-09-30',payments:[payment(1,{variableSymbol:'',date:'2026-09-30'})]}))).rejects.toThrow(/forma úhrady nebo datum/);
+    expect(client.writes).toHaveLength(0);
+  });
+  it('settles 1000 repeated amounts by date with the same bounded reads',async()=>{
+    const day=(n:number)=>new Date(Date.UTC(2000,0,1)+n*86_400_000).toISOString().slice(0,10);
+    const client=new Client();client.invoices=Array.from({length:1000},(_,i)=>byDue(i+1,day(i*11)));
+    const payments=Array.from({length:1000},(_,i)=>payment(i+1,{variableSymbol:'',date:day(i*11+(i%11)-5),mark:{page:1,x:.03,y:.05+i*.0009}}));
+    const started=performance.now(),result=await run(client,input({payments})),ms=performance.now()-started;
+    expect(result.settled).toBe(1000);expect(result.rows.every((r:Fields,i:number)=>r.document.id===i+1&&r.dateMatch.basis==='transferDue')).toBe(true);
+    expect(client.writes).toHaveLength(1);expect(client.calls).toHaveLength(31);expect(ms).toBeLessThan(10_000);
   });
   it('processes 1000 movements with one write and bounded reads',async()=>{
     const client=new Client();client.invoices=Array.from({length:1000},(_,i)=>invoice(i+1,100+i,{symVar:String(i+1)}));
