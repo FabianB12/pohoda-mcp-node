@@ -29,6 +29,7 @@ describe("Canonical MCP operator guide", () => {
       // initialize delivers instructions without a separate resource read.
       expect(client.getInstructions()).toBe(POHODA_SERVER_INSTRUCTIONS);
       expect(client.getInstructions()).toContain("Before processing documents, read pohoda://guide");
+      expect(client.getInstructions()).toContain("do not request mouse, keyboard or desktop-control access");
       expect(POHODA_SERVER_INSTRUCTIONS.split(/\s+/).length).toBeLessThan(260);
 
       const resources = await client.listResources();
@@ -51,6 +52,10 @@ describe("Canonical MCP operator guide", () => {
       expect(guide.defaultExpenseWorkflow.import).toContain("expectedWorkbookSha256");
       expect(guide.sourceExtraction.uncertainty).toContain("Never invent");
       expect(guide.expensePolicy.verification).toContain("MCP-ID:");
+      expect(guide.desktopAccess.routine).toContain("Rendering a PDF file for visual reading does not require desktop access");
+      expect(guide.desktopAccess.refusal).toContain("Do not ask again for desktop control");
+      expect(guide.desktopAccess.refusal).toContain("never permits bypassing a denied accounting write");
+      expect(guide.desktopAccess.unavailable).toContain("minimal manual step");
       expect(guide.clientContext.recovery).toContain("original workbook's exact databaseId");
       expect(guide.xmlTransport.disconnected).toContain("proves neither creation nor rejection");
       expect(client.getInstructions()).toContain("even if every document is already in POHODA");

@@ -6,6 +6,7 @@ export const POHODA_GUIDE_URI = "pohoda://guide";
 /** Sent during MCP initialization; hosts decide how to present it to the model. */
 export const POHODA_SERVER_INSTRUCTIONS = [
   "POHODA accounting server using the XML CLI. Before processing documents, read pohoda://guide; if resource access is unavailable, call get_usage_guide. Read it once per conversation and again after a context reset.",
+  "Use MCP and file tools for routine POHODA work; do not request mouse, keyboard or desktop-control access.",
   "A request to process invoice/receipt PDFs is complete only after delivering a linked editable XLSX preview, then waiting for user review. Duplicates and discrepancies belong in that preview, even if every document is already in POHODA; they are not reasons to stop before creating it. Use prepare_expense_review -> inspect_expense_review -> import_expense_review with approved=true and the inspected workbook hash. Processing documents alone is not approval to import.",
   "Discover the correct client/year and pass databaseId explicitly; obtain the VAT period. Preserve source amounts, use short document descriptions, and keep review notes out of POHODA. PDF imports must archive the original source and link only the pages belonging to each document.",
   "Bank statement PDFs are not invoice/receipt documents: use process_bank_statement, never the expense XLSX workflow. Call it with execute=false first and show the concrete plan; use execute=true only within the user's authorization and any host approval. Never bypass a rejected or unapproved write with other tools. After correcting a definite failure, obtain fresh approval and recheck current records before an official retry; unresolved uncertain writes must be reconciled first.",
@@ -20,6 +21,11 @@ export const POHODA_USAGE_GUIDE = {
     delivery: "Server instructions are sent at initialization. Whether a host injects them or automatically reads resources depends on that host; publishing a resource does not itself load it into model context."
   },
   integration: "Use only the POHODA XML CLI workflow. Old HTTP, mServer, PHP and profile-based instructions are legacy.",
+  desktopAccess: {
+    routine: "Process documents and bank statements through the POHODA MCP, PDF and file tools. Discover units, read codebooks, extract/render PDF files, create/read XLSX reviews, import and verify through those tools. Do not request mouse, keyboard, screen-control or remote-desktop access for this work, and do not open desktop POHODA or Excel just to inspect data already available through tools. Rendering a PDF file for visual reading does not require desktop access.",
+    refusal: "If the user refuses desktop access or says they need to keep working, respect that choice and continue the authorized task through MCP and file tools. Do not ask again for desktop control, move the mouse or stop a task that can be completed without it. A desktop-access refusal is not a refusal of the separately authorized MCP workflow; it also never permits bypassing a denied accounting write.",
+    unavailable: "If a genuinely UI-only operation cannot be completed by the available tools, explain the specific missing capability and the minimal manual step the user can perform. Do not request desktop control speculatively or repeatedly. Use desktop control only if the user explicitly requests that mode for that operation."
+  },
   clientContext: {
     period: "Confirm the client/year and VAT period YYYY-MM. Use the VAT period specified by the user or an explicit client/batch setting; never infer it from invoice contents or the database filename. If a critical fact is missing, ask a focused question rather than guessing.",
     codebooks: "Read the client's own codebooks, cash registers, accounting assignments and number series. Historical examples from another client/year are not defaults.",
